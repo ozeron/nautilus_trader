@@ -117,8 +117,8 @@ use crate::{
             quantity_from_decimal,
         },
         rate_limit::{
-            LighterTxRateLimiter, await_cancel_quota, await_tx_quota, build_cancel_rate_limiter,
-            build_tx_rate_limiter, resolve_quota,
+            LighterLimiterWaits, LighterTxRateLimiter, await_cancel_quota_counted,
+            await_tx_quota_counted, build_cancel_rate_limiter, build_tx_rate_limiter, resolve_quota,
         },
         symbol::{
             MARKET_ID_INFO_KEY, MarketRegistry, format_venue_symbol,
@@ -249,6 +249,7 @@ pub struct LighterExecutionClient {
     instrument_subscription: Option<InstrumentSubscription>,
     tx_rate_limiter: Arc<LighterTxRateLimiter>,
     cancel_rate_limiter: Arc<LighterTxRateLimiter>,
+    limiter_waits: LighterLimiterWaits,
     tx_send_sequencer: TxSendSequencer,
     nonce_submission_gate: Arc<tokio::sync::RwLock<()>>,
     nonce_ready_connection_epoch: Arc<AtomicU64>,
@@ -344,6 +345,7 @@ impl LighterExecutionClient {
         // same size; a burst of creates must not delay cancels.
         let cancel_rate_limiter =
             build_cancel_rate_limiter(config.cancel_quota_per_min, config.sendtx_quota_per_min);
+        let limiter_waits = LighterLimiterWaits::default();
 
         let raw_http = LighterRawHttpClient::new_with_quotas(
             config.environment,
@@ -396,6 +398,7 @@ impl LighterExecutionClient {
             instrument_subscription: None,
             tx_rate_limiter,
             cancel_rate_limiter,
+            limiter_waits,
             tx_send_sequencer: TxSendSequencer::new(),
             nonce_submission_gate: Arc::new(tokio::sync::RwLock::new(())),
             nonce_ready_connection_epoch: Arc::new(AtomicU64::new(0)),
@@ -436,6 +439,28 @@ impl LighterExecutionClient {
     #[must_use]
     pub fn pending_tasks_all_finished(&self) -> bool {
         self.pending_tasks.all_finished()
+    }
+
+    /// Cumulative time this client's sends spent waiting for rate-limit capacity.
+    ///
+    /// The handle reads live counters: `create_wait()` is the main `lighter:tx`
+    /// bucket (creates, modifies, cancel-all, batches), `cancel_wait()` is the
+    /// single-cancel `lighter:tx:cancel` bucket.
+    #[must_use]
+    pub fn limiter_waits(&self) -> LighterLimiterWaits {
+        self.limiter_waits.clone()
+    }
+
+    /// Cumulative time creates (and other main-bucket sends) waited on `lighter:tx`.
+    #[must_use]
+    pub fn create_limiter_wait(&self) -> Duration {
+        self.limiter_waits.create_wait()
+    }
+
+    /// Cumulative time single cancels waited on `lighter:tx:cancel`.
+    #[must_use]
+    pub fn cancel_limiter_wait(&self) -> Duration {
+        self.limiter_waits.cancel_wait()
     }
 
     /// Cancels all open orders across the account's markets and strategies, including uncached orders.
@@ -2136,6 +2161,7 @@ impl LighterExecutionClient {
             ws_client: self.ws_client.clone(),
             tx_rate_limiter: Arc::clone(&self.tx_rate_limiter),
             cancel_rate_limiter: Arc::clone(&self.cancel_rate_limiter),
+            limiter_waits: self.limiter_waits.clone(),
             tx_send_sequencer: self.tx_send_sequencer.clone(),
             nonce_submission_gate: Arc::clone(&self.nonce_submission_gate),
             nonce_ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
@@ -2512,10 +2538,11 @@ impl LighterExecutionClient {
         let clock = self.clock;
 
         let tx_rate_limiter = self.tx_rate_limiter.clone();
+        let limiter_waits = self.limiter_waits.clone();
 
         self.spawn_task("modify_order", async move {
             send_reservation.wait_for_turn().await;
-            await_tx_quota(&tx_rate_limiter).await;
+            await_tx_quota_counted(&tx_rate_limiter, &limiter_waits).await;
 
             let pending = PendingSendTx {
                 batch_id: None,
@@ -2892,10 +2919,11 @@ impl LighterExecutionClient {
         let clock = self.clock;
 
         let tx_rate_limiter = self.tx_rate_limiter.clone();
+        let limiter_waits = self.limiter_waits.clone();
 
         self.spawn_task("update_leverage", async move {
             send_reservation.wait_for_turn().await;
-            await_tx_quota(&tx_rate_limiter).await;
+            await_tx_quota_counted(&tx_rate_limiter, &limiter_waits).await;
             dispatch.enqueue_pending_sendtx(PendingSendTx {
                 batch_id: None,
                 connection_epoch,
@@ -3457,6 +3485,7 @@ struct FanoutDispatchContext {
     ws_client: LighterWebSocketClient,
     tx_rate_limiter: Arc<LighterTxRateLimiter>,
     cancel_rate_limiter: Arc<LighterTxRateLimiter>,
+    limiter_waits: LighterLimiterWaits,
     tx_send_sequencer: TxSendSequencer,
     nonce_submission_gate: Arc<tokio::sync::RwLock<()>>,
     nonce_ready_connection_epoch: Arc<AtomicU64>,
@@ -3574,6 +3603,7 @@ impl FanoutDispatchContext {
         let credential = credential.clone();
         let clock = self.clock;
         let tx_rate_limiter = self.tx_rate_limiter.clone();
+        let limiter_waits = self.limiter_waits.clone();
         let dispatched_hash = tx_hash.clone();
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
@@ -3582,7 +3612,7 @@ impl FanoutDispatchContext {
                 {
                     let ready = async {
                         send_reservation.wait_for_turn().await;
-                        await_tx_quota(&tx_rate_limiter).await;
+                        await_tx_quota_counted(&tx_rate_limiter, &limiter_waits).await;
                     };
 
                     tokio::pin!(ready);
@@ -4147,7 +4177,7 @@ impl FanoutDispatchContext {
         self.emitter.emit_order_submitted(&order);
         log::debug!("Lighter submit_order: queueing CreateOrder tx for {client_order_id}");
         send_reservation.wait_for_turn().await;
-        await_tx_quota(&self.tx_rate_limiter).await;
+        await_tx_quota_counted(&self.tx_rate_limiter, &self.limiter_waits).await;
         self.dispatch.enqueue_pending_sendtx(PendingSendTx {
             batch_id: None,
             connection_epoch,
@@ -4358,7 +4388,7 @@ impl FanoutDispatchContext {
     ) {
         let connection_epoch = prepared.send_reservation.connection_epoch;
         prepared.send_reservation.wait_for_turn().await;
-        await_cancel_quota(&self.cancel_rate_limiter).await;
+        await_cancel_quota_counted(&self.cancel_rate_limiter, &self.limiter_waits).await;
         self.enqueue_cancel_order(&prepared, emit_cancel_rejected);
         let result = self
             .ws_client
@@ -4438,7 +4468,7 @@ impl FanoutDispatchContext {
         let connection_epoch = group[0].send_reservation.connection_epoch;
         let id = format!("{TX_BATCH_ID_PREFIX}{}", group[0].pending.tx_hash);
         group[0].send_reservation.wait_for_turn().await;
-        await_tx_quota(&self.tx_rate_limiter).await;
+        await_tx_quota_counted(&self.tx_rate_limiter, &self.limiter_waits).await;
 
         let data = crate::websocket::messages::LighterWsSendTxBatch {
             id: id.clone(),

@@ -46,7 +46,11 @@
 
 use std::{
     num::NonZeroU32,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use ahash::AHashMap;
@@ -149,6 +153,44 @@ pub fn resolve_quota(per_min: Option<u32>) -> Quota {
         .map_or(*LIGHTER_REST_QUOTA, Quota::per_minute)
 }
 
+/// Cumulative time Lighter sends waited for rate-limit capacity. A send that
+/// finds its bucket ready records zero: each field is only advanced when the
+/// bucket actually delayed the caller.
+#[derive(Clone, Debug, Default)]
+pub struct LighterLimiterWaits {
+    create_ns: Arc<AtomicU64>,
+    cancel_ns: Arc<AtomicU64>,
+}
+
+impl LighterLimiterWaits {
+    /// Total time main-bucket (`lighter:tx`) sends waited: creates, modifies,
+    /// cancel-all, batches, and scheduled-cancel renewal.
+    #[must_use]
+    pub fn create_wait(&self) -> Duration {
+        Duration::from_nanos(self.create_ns.load(Ordering::Relaxed))
+    }
+
+    /// Total time single cancels waited on their own bucket (`lighter:tx:cancel`).
+    #[must_use]
+    pub fn cancel_wait(&self) -> Duration {
+        Duration::from_nanos(self.cancel_ns.load(Ordering::Relaxed))
+    }
+
+    fn record_create(&self, waited: Duration) {
+        let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+        let _ = self.create_ns.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            Some(current.saturating_add(nanos))
+        });
+    }
+
+    fn record_cancel(&self, waited: Duration) {
+        let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+        let _ = self.cancel_ns.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            Some(current.saturating_add(nanos))
+        });
+    }
+}
+
 /// Resolves the single-cancel quota. An explicit `cancel_quota_per_min` wins;
 /// otherwise the bucket matches the main transaction quota because the venue
 /// gives both buckets the same size. Unset or zero everywhere falls back to the
@@ -205,6 +247,33 @@ pub async fn await_cancel_quota(limiter: &LighterTxRateLimiter) {
     limiter
         .await_keys_ready(Some(&[Ustr::from(LIGHTER_TX_CANCEL_BUCKET)]))
         .await;
+}
+
+/// [`await_tx_quota`], recording only the time the main bucket actually delayed
+/// the caller in `waits.create_wait()`.
+pub async fn await_tx_quota_counted(limiter: &LighterTxRateLimiter, waits: &LighterLimiterWaits) {
+    let key = Ustr::from(LIGHTER_TX_BUCKET);
+    if limiter.check_key(&key).is_ok() {
+        return;
+    }
+    let started = Instant::now();
+    limiter.await_keys_ready(Some(&[key])).await;
+    waits.record_create(started.elapsed());
+}
+
+/// [`await_cancel_quota`], recording only the time the cancel bucket actually
+/// delayed the caller in `waits.cancel_wait()`.
+pub async fn await_cancel_quota_counted(
+    limiter: &LighterTxRateLimiter,
+    waits: &LighterLimiterWaits,
+) {
+    let key = Ustr::from(LIGHTER_TX_CANCEL_BUCKET);
+    if limiter.check_key(&key).is_ok() {
+        return;
+    }
+    let started = Instant::now();
+    limiter.await_keys_ready(Some(&[key])).await;
+    waits.record_cancel(started.elapsed());
 }
 
 #[cfg(test)]
@@ -284,6 +353,36 @@ mod tests {
             "cancel bucket is independent of the exhausted main bucket"
         );
         assert!(cancel_limiter.check_key(&cancel).is_err());
+    }
+
+    #[tokio::test]
+    async fn counted_awaits_record_only_real_bucket_waits() {
+        let limiter = RateLimiter::new_with_quota(
+            None,
+            vec![(
+                Ustr::from(LIGHTER_TX_CANCEL_BUCKET),
+                Quota::with_period(Duration::from_millis(80))
+                    .unwrap()
+                    .allow_burst(NonZeroU32::new(1).unwrap()),
+            )],
+        );
+        let waits = LighterLimiterWaits::default();
+
+        await_cancel_quota_counted(&limiter, &waits).await;
+        assert_eq!(
+            waits.cancel_wait(),
+            Duration::ZERO,
+            "a ready bucket must record no wait"
+        );
+        assert_eq!(waits.create_wait(), Duration::ZERO);
+
+        await_cancel_quota_counted(&limiter, &waits).await;
+        assert!(
+            waits.cancel_wait() >= Duration::from_millis(50),
+            "the second cancel waited for its bucket, recorded {:?}",
+            waits.cancel_wait()
+        );
+        assert_eq!(waits.create_wait(), Duration::ZERO);
     }
 
     #[rstest]

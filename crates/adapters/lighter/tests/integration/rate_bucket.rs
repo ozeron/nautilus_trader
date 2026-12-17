@@ -81,6 +81,12 @@ async fn cancel_is_not_delayed_by_exhausted_tx_bucket() {
         client.tx_rate_limiter.check_key(&tx_key).is_err(),
         "the cancel must not have consumed main-bucket capacity"
     );
+    assert_eq!(
+        client.cancel_limiter_wait(),
+        Duration::ZERO,
+        "a ready cancel bucket records no wait"
+    );
+    assert_eq!(client.create_limiter_wait(), Duration::ZERO);
 
     client.disconnect().await.unwrap();
 }
@@ -131,6 +137,80 @@ async fn cancel_bucket_delays_only_past_its_quota() {
         "the second cancel waited for the cancel-bucket refill"
     );
     assert_eq!(send_tx_type(&state.send_txs().await[before + 1]), 15);
+    assert!(
+        client.cancel_limiter_wait() >= Duration::from_millis(250),
+        "the waited cancel is counted, got {:?}",
+        client.cancel_limiter_wait()
+    );
+    assert_eq!(
+        client.create_limiter_wait(),
+        Duration::ZERO,
+        "cancel waits must not count against the create counter"
+    );
+    assert_eq!(
+        client.limiter_waits().cancel_wait(),
+        client.cancel_limiter_wait()
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+/// Creates wait on the main transaction bucket and are counted separately from cancels.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_wait_counter_tracks_the_tx_bucket() {
+    let (addr, state) = start_server().await;
+    let (mut client, _rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+
+    let tx_key = Ustr::from(LIGHTER_TX_BUCKET);
+    client.tx_rate_limiter = Arc::new(RateLimiter::new_with_quota(
+        None,
+        vec![(
+            tx_key,
+            Quota::with_period(Duration::from_millis(400))
+                .unwrap()
+                .allow_burst(NonZeroU32::new(1).unwrap()),
+        )],
+    ));
+
+    let first = make_limit_order(
+        "O-CREATE-WAIT-1",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let second = make_limit_order(
+        "O-CREATE-WAIT-2",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, first.clone());
+    cache_order(&cache, second.clone());
+    let before = state.send_txs().await.len();
+
+    client.submit_order(submit_command(&first)).unwrap();
+    await_send_tx_count(&state, before + 1).await;
+    assert_eq!(
+        client.create_limiter_wait(),
+        Duration::ZERO,
+        "the first create uses the ready token"
+    );
+
+    client.submit_order(submit_command(&second)).unwrap();
+    await_send_tx_count(&state, before + 2).await;
+    assert!(
+        client.create_limiter_wait() >= Duration::from_millis(250),
+        "the waited create is counted, got {:?}",
+        client.create_limiter_wait()
+    );
+    assert_eq!(client.cancel_limiter_wait(), Duration::ZERO);
 
     client.disconnect().await.unwrap();
 }
