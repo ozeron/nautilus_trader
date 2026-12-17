@@ -1,8 +1,11 @@
 //! Public MDS. All data channels share the connection sequence.
-//! Each level2 pulse replaces the displayed book, including after reconnect.
+//! Each level2 pulse carries the whole displayed book. `handover::Output` publishes only the
+//! levels that changed since the last published book, and a full snapshot after each subscribe,
+//! depth change, reconnect, sequence gap (which reconnects) and planned handover.
 //! A payload that does not fit its instrument (for example a size off the declared lot)
-//! is quarantined with its raw frame and the socket stays up; transport, sequence and
-//! subscription failures still reconnect.
+//! is counted and skipped. Raw frames require debug mode. Transport, sequence and
+//! subscription failures still reconnect. A failed replacement leaves the active socket
+//! and its loss counters untouched.
 mod handover;
 
 use std::{
@@ -29,7 +32,7 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) type Demand = HashMap<(Channel, InstrumentId), Option<u16>>;
+pub(crate) type Demand = HashMap<(Channel, InstrumentId), Want>;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Subscriptions = BTreeSet<(Channel, InstrumentId)>;
 
@@ -40,12 +43,24 @@ pub(crate) struct Stream {
     pub cancel: CancellationToken,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Want {
+    pub limit: Option<u16>,
+    pub generation: u64,
+}
+
 #[derive(Deserialize)]
 struct Envelope<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
     symbol: Option<&'a str>,
     sequence: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Active,
+    Replacement,
 }
 
 #[derive(Default)]
@@ -199,7 +214,7 @@ impl Stream {
                                     break;
                                 }
                                 output.new_epoch();
-                                for data in ready.bootstrap { output.publish(&self.sender, data)?; }
+                                for data in ready.bootstrap { output.publish(&self.sender, data, &demand)?; }
                                 ws = ready.socket;
                                 seq = ready.sequence;
                                 health = ready.health;
@@ -229,8 +244,8 @@ impl Stream {
                         let message = incoming.context("QFEX stream closed")??;
                         match message {
                             Message::Text(text) => {
-                                if let Some(data) = self.frame(&text, &demand, &mut seq, &mut health)? {
-                                    output.publish(&self.sender, data)?;
+                                if let Some(data) = self.frame(&text, &demand, &mut seq, &mut health, Source::Active).inspect_err(|_| { self.config.quarantined.gap(); })? {
+                                    output.publish(&self.sender, data, &demand)?;
                                 }
                             }
                             Message::Pong(payload) if payload.as_ref() == ping_id.to_be_bytes() => awaiting_pong = false,
@@ -250,6 +265,7 @@ impl Stream {
         demand: &Demand,
         last: &mut Option<u64>,
         health: &mut SubscriptionHealth,
+        source: Source,
     ) -> anyhow::Result<Option<Data>> {
         let received = get_atomic_clock_realtime().get_time_ns();
         if self.config.debug_frames {
@@ -261,35 +277,37 @@ impl Stream {
                 health.acknowledged(text)?;
                 return Ok(None);
             }
-            "error" => anyhow::bail!("QFEX subscription rejected: {text}"),
+            "error" => anyhow::bail!("QFEX subscription rejected"),
             _ => {}
         }
         let Some(channel) = Channel::from_wire(frame.kind) else {
             return Ok(None);
         };
         let seq = frame.sequence.context("missing QFEX sequence")?;
-        if let Some(prior) = last.replace(seq) {
-            anyhow::ensure!(
-                prior.checked_add(1) == Some(seq),
-                "QFEX sequence discontinuity {prior} -> {seq}"
-            );
+        if let Some(prior) = last.replace(seq)
+            && prior.checked_add(1) != Some(seq)
+        {
+            anyhow::bail!("QFEX sequence discontinuity {prior} -> {seq}");
         }
         let spec = *self
             .instruments
             .get(frame.symbol.context("missing QFEX symbol")?)
             .context("unknown QFEX symbol")?;
         let key = (channel, spec.id);
-        let Some(&limit) = demand.get(&key) else {
+        let Some(want) = demand.get(&key) else {
             return Ok(None);
         };
-        match Self::payload(text, channel, spec, limit, received, health) {
+        match Self::payload(text, channel, spec, want.limit, received, health) {
             Ok(data) => Ok(data),
+            Err(error) if source == Source::Replacement => Err(error),
             Err(error) => {
-                log::warn!(
-                    "QFEX {} {} message quarantined: {error:#}; raw={text}",
-                    channel.wire(),
-                    spec.id
-                );
+                if self.config.quarantined.add() {
+                    log::warn!(
+                        "QFEX {} {} message quarantined: {error:#}",
+                        channel.wire(),
+                        spec.id
+                    );
+                }
                 Ok(None)
             }
         }
@@ -340,6 +358,23 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nautilus_model::enums::BookAction;
+
+    impl Want {
+        const fn depth(limit: u16, generation: u64) -> Self {
+            Self {
+                limit: Some(limit),
+                generation,
+            }
+        }
+
+        const fn stream(generation: u64) -> Self {
+            Self {
+                limit: None,
+                generation,
+            }
+        }
+    }
     use tokio::{net::TcpListener, sync::mpsc};
     use tokio_tungstenite::accept_async;
 
@@ -384,8 +419,8 @@ mod tests {
             cancel: CancellationToken::new(),
         };
         let (_demand, mut rx) = watch::channel(Demand::from([
-            ((Channel::Depth, id), Some(20)),
-            ((Channel::Trades, id), None),
+            ((Channel::Depth, id), Want::depth(20, 0)),
+            ((Channel::Trades, id), Want::stream(1)),
         ]));
         let outcome = timeout(
             Duration::from_secs(4),
@@ -505,7 +540,10 @@ mod tests {
             sender: EventSender::from(tx),
             cancel: cancel.clone(),
         };
-        let (_demand, rx) = watch::channel(Demand::from([((Channel::Trades, spec.id), None)]));
+        let (_demand, rx) = watch::channel(Demand::from([(
+            (Channel::Trades, spec.id),
+            Want::stream(0),
+        )]));
         let task = tokio::spawn(stream.connect_and_run(rx).await?);
         for expected in ["overlap", "replacement-only"] {
             let Some(DataEvent::Data(Data::Trade(tick))) =
@@ -547,8 +585,10 @@ mod tests {
                     r#"{"type":"subscribed","channels":["trade"],"symbols":["INTC-USD"]}"#,
                 ))
                 .await?;
-            socket.send(trade(1, "off-lot", "20.872")).await?;
-            socket.send(trade(2, "valid", "20.87")).await?;
+            for seq in 1..=32 {
+                socket.send(trade(seq, "off-lot", "20.872")).await?;
+            }
+            socket.send(trade(33, "valid", "20.87")).await?;
             while let Some(Ok(_)) = socket.next().await {}
             anyhow::Ok(())
         });
@@ -563,7 +603,25 @@ mod tests {
             sender: EventSender::from(tx),
             cancel: cancel.clone(),
         };
-        let (_demand, rx) = watch::channel(Demand::from([((Channel::Trades, spec.id), None)]));
+        let (_demand, rx) = watch::channel(Demand::from([(
+            (Channel::Trades, spec.id),
+            Want::stream(0),
+        )]));
+        let rejected = stream.config.quarantined.clone();
+        let mut health = SubscriptionHealth::default();
+        let bad = r#"{"type":"trade","sequence":1,"symbol":"INTC-USD"}"#;
+        assert!(
+            stream
+                .frame(
+                    bad,
+                    &rx.borrow(),
+                    &mut None,
+                    &mut health,
+                    Source::Replacement
+                )
+                .is_err()
+        );
+        assert_eq!(rejected.count(), 0);
         let task = tokio::spawn(stream.connect_and_run(rx).await?);
         let Some(DataEvent::Data(Data::Trade(tick))) =
             timeout(Duration::from_secs(5), events.recv()).await?
@@ -571,6 +629,7 @@ mod tests {
             anyhow::bail!("missing valid trade after quarantined one");
         };
         assert_eq!(tick.trade_id.as_str(), "valid");
+        assert_eq!(rejected.count(), 32);
         cancel.cancel();
         task.await?;
         server.await??;
@@ -578,7 +637,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gap_resubscribes_and_replaces_book() -> anyhow::Result<()> {
+    async fn unchanged_books_are_silent_and_gap_resubscribes_with_a_snapshot() -> anyhow::Result<()>
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url_ws = format!("ws://{}", listener.local_addr()?);
         let spec = TickSpec {
@@ -587,7 +647,7 @@ mod tests {
             lot: "0.001".parse().map_err(anyhow::Error::msg)?,
         };
         let server = tokio::spawn(async move {
-            for sequences in [&[1, 3][..], &[1][..]] {
+            for sequences in [&[1, 2, 3, 5][..], &[1][..]] {
                 let (tcp, _) = listener.accept().await?;
                 let mut socket = accept_async(tcp).await?;
                 let sub = socket.next().await.context("missing subscription")??;
@@ -596,8 +656,9 @@ mod tests {
                     cmd,
                     json!({"type":"subscribe","channels":["level2"],"symbols":["AAPL-USD"]})
                 );
-                for seq in sequences {
-                    let msg = json!({"type":"level2","symbol":"AAPL-USD","time":"2026-11-28T00:00:00Z","sequence":seq,"bid":[["10","2"]],"ask":[["11","1"]]});
+                for &seq in sequences {
+                    let bid = if seq == 3 { "3" } else { "2" };
+                    let msg = json!({"type":"level2","symbol":"AAPL-USD","time":"2026-11-28T00:00:00Z","sequence":seq,"bid":[["10",bid]],"ask":[["11","1"]]});
                     socket.send(Message::text(msg.to_string())).await?;
                 }
                 if sequences.len() > 1 {
@@ -621,9 +682,16 @@ mod tests {
             sender: EventSender::from(tx),
             cancel: cancel.clone(),
         };
-        let (_demand, rx) = watch::channel(Demand::from([((Channel::Depth, spec.id), Some(20))]));
+        let (_demand, rx) = watch::channel(Demand::from([(
+            (Channel::Depth, spec.id),
+            Want::depth(20, 0),
+        )]));
         let task = tokio::spawn(stream.connect_and_run(rx).await?);
-        for expected_sequence in 1..=2 {
+        for (expected_sequence, action) in [
+            (1, BookAction::Clear),
+            (3, BookAction::Update),
+            (4, BookAction::Clear),
+        ] {
             let event = timeout(Duration::from_secs(5), events.recv())
                 .await?
                 .context("missing book")?;
@@ -631,10 +699,7 @@ mod tests {
                 anyhow::bail!("unexpected data")
             };
             assert_eq!(book.sequence, expected_sequence);
-            assert_eq!(
-                book.deltas.first().context("empty batch")?.action,
-                nautilus_model::enums::BookAction::Clear
-            );
+            assert_eq!(book.deltas.first().context("empty batch")?.action, action);
         }
         cancel.cancel();
         task.await?;

@@ -7366,6 +7366,7 @@ dependencies = [
  "nautilus-core",
  "nautilus-model",
  "nautilus-network",
+ "nt-dex-support",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -7373,6 +7374,21 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "url",
+]
+
+[[package]]
+name = "nt-dex-support"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jiff 0.2.46",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-model",
+ "rust_decimal",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

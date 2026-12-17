@@ -25,6 +25,7 @@ members = [
   "crates/adapters/polymarket",
   "crates/adapters/qfex",
   "crates/adapters/sandbox",
+  "crates/adapters/support",
   "crates/adapters/tardis",
   "crates/analysis",
   "crates/backtest",

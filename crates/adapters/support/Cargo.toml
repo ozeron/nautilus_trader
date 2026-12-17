@@ -1,0 +1,21 @@
+[package]
+name = "nt-dex-support"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+autotests = false
+
+[dependencies]
+anyhow = "1"
+jiff = "0.2"
+log = "0.4"
+nautilus-common = { workspace = true, features = ["live"] }
+nautilus-core.workspace = true
+nautilus-model = { workspace = true, features = ["high-precision"] }
+rust_decimal = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio-util = "0.7"
+
+[lints]
+workspace = true

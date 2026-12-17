@@ -1,6 +1,15 @@
 //! Nautilus lifecycle, fresh instrument requests, and live subscription demand.
+//! Each added demand gets a new generation, so the stream can tell a resubscribe from the
+//! subscription it replaced even when both changes reach it in one update.
 
-use std::{collections::HashMap, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use anyhow::Context;
 use nautilus_common::{
@@ -9,24 +18,22 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            BarsResponse, BookResponse, DataRequestFailed, DataResponse, FundingRatesResponse,
-            InstrumentResponse, InstrumentsResponse, RequestBars, RequestBookSnapshot,
-            RequestFundingRates, RequestInstrument, RequestInstruments, SubscribeBookDeltas,
-            SubscribeFundingRates, SubscribeIndexPrices, SubscribeMarkPrices, SubscribeQuotes,
-            SubscribeTrades, UnsubscribeBookDeltas, UnsubscribeFundingRates,
+            BarsResponse, BookResponse, DataResponse, FundingRatesResponse, RequestBars,
+            RequestBookSnapshot, RequestFundingRates, RequestInstrument, RequestInstruments,
+            SubscribeBookDeltas, SubscribeFundingRates, SubscribeIndexPrices, SubscribeMarkPrices,
+            SubscribeQuotes, SubscribeTrades, UnsubscribeBookDeltas, UnsubscribeFundingRates,
             UnsubscribeIndexPrices, UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
-use nautilus_core::{
-    UUID4, UnixNanos, datetime::datetime_to_unix_nanos, time::get_atomic_clock_realtime,
-};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    enums::BookType,
     identifiers::{ClientId, InstrumentId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    instruments::InstrumentAny,
 };
-use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use nt_dex_support::requests::{self, bounds, submit};
+use nt_dex_support::session::Tasks;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -35,22 +42,15 @@ use crate::{
     config::QfexDataClientConfig,
     http::QfexHttpClient,
     parse::{self, Channel, TickSpec},
-    websocket::{Demand, Stream},
+    websocket::{Demand, Stream, Want},
 };
 
 #[derive(Debug)]
 struct Session {
     candles: CandleSubscriptions,
     demand: watch::Sender<Demand>,
-    cancel: CancellationToken,
-    task: JoinHandle<()>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        self.task.abort();
-    }
+    generations: AtomicU64,
+    tasks: Tasks,
 }
 
 #[derive(Debug)]
@@ -79,7 +79,7 @@ impl QfexDataClient {
     fn session(&self) -> anyhow::Result<&Session> {
         self.session
             .as_ref()
-            .filter(|s| !s.task.is_finished() && !s.cancel.is_cancelled())
+            .filter(|s| s.tasks.running())
             .context("Qfex data client is disconnected")
     }
 
@@ -101,7 +101,7 @@ impl QfexDataClient {
                 anyhow::ensure!(
                     desired
                         .get(&(kind, *id))
-                        .is_none_or(|active| *active == limit),
+                        .is_none_or(|active| active.limit == limit),
                     "Qfex book depth cannot change while subscribed for {id}"
                 );
             }
@@ -109,7 +109,10 @@ impl QfexDataClient {
         session.demand.send_if_modified(|current| {
             let before = current.len();
             for &id in ids {
-                current.entry((kind, id)).or_insert(limit);
+                current.entry((kind, id)).or_insert_with(|| Want {
+                    limit,
+                    generation: session.generations.fetch_add(1, Ordering::Relaxed),
+                });
             }
             before != current.len()
         });
@@ -131,33 +134,16 @@ impl QfexDataClient {
         Ok(())
     }
 
-    fn response<F, Fut>(&self, request_id: UUID4, run: F) -> anyhow::Result<()>
+    fn response<Fut>(
+        &self,
+        request_id: UUID4,
+        run: impl FnOnce(QfexHttpClient) -> Fut + Send + 'static,
+    ) -> anyhow::Result<()>
     where
-        F: FnOnce(QfexHttpClient) -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<DataResponse>> + Send,
     {
-        let cancel = self.session()?.cancel.clone();
-        let http = self.http.clone();
-        let sender = self.sender.clone();
-        get_runtime().spawn(async move {
-            let result = tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err(anyhow::anyhow!("QFEX session disconnected")),
-                result = run(http) => result,
-            };
-            let event = match result {
-                Ok(response) => DataEvent::Response(response),
-                Err(error) => DataEvent::RequestFailed(DataRequestFailed {
-                    request_id,
-                    reason: format!("{error:#}"),
-                    response: None,
-                }),
-            };
-            if let Err(error) = sender.send(event) {
-                log::warn!("could not deliver QFEX request {request_id}: {error}");
-            }
-        });
-        Ok(())
+        let cancel = self.session()?.tasks.cancel.clone();
+        submit(request_id, &self.sender, cancel, &self.http, run)
     }
 
     fn definitions(
@@ -168,7 +154,7 @@ impl QfexDataClient {
         + 'static,
     ) -> anyhow::Result<()> {
         let specs = self.specs.clone();
-        let cancel = self.session()?.cancel.clone();
+        let cancel = self.session()?.tasks.cancel.clone();
         self.response(request_id, move |http| async move {
             let definitions = http.instruments().await?;
             if !session_specs_match(&specs, &definitions) {
@@ -190,10 +176,8 @@ fn session_specs_match(
                 return false;
             };
             current.get(&value.id).is_some_and(|spec| {
-                spec.tick == value.price_increment
-                    && spec.tick.precision == value.price_increment.precision
-                    && spec.lot == value.size_increment
-                    && spec.lot.precision == value.size_increment.precision
+                nt_dex_support::instruments::same_price(spec.tick, value.price_increment)
+                    && nt_dex_support::instruments::same_size(spec.lot, value.size_increment)
             })
         })
 }
@@ -204,6 +188,16 @@ fn now() -> UnixNanos {
 
 #[async_trait::async_trait(?Send)]
 impl DataClient for QfexDataClient {
+    nt_dex_support::unsupported_subscriptions!(
+        subscribe: SubscribeCustomData,
+        subscribe_instruments: SubscribeInstruments,
+        subscribe_instrument: SubscribeInstrument,
+        subscribe_book_depth: SubscribeBookDepth,
+        subscribe_instrument_status: SubscribeInstrumentStatus,
+        subscribe_instrument_close: SubscribeInstrumentClose,
+        subscribe_option_greeks: SubscribeOptionGreeks,
+    );
+
     fn client_id(&self) -> ClientId {
         self.client_id
     }
@@ -218,7 +212,7 @@ impl DataClient for QfexDataClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         if let Some(session) = &self.session {
-            session.cancel.cancel();
+            session.tasks.cancel.cancel();
         }
         self.specs = Arc::default();
         Ok(())
@@ -275,18 +269,16 @@ impl DataClient for QfexDataClient {
         self.session = Some(Session {
             candles: CandleSubscriptions::default(),
             demand,
-            cancel,
-            task: get_runtime().spawn(task),
+            generations: AtomicU64::new(0),
+            tasks: Tasks::new(cancel, get_runtime().spawn(task), None),
         });
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.stop()?;
-        if let Some(mut session) = self.session.take()
-            && let Ok(join) = timeout(Duration::from_secs(2), &mut session.task).await
-        {
-            join?;
+        if let Some(session) = self.session.take() {
+            session.tasks.shutdown().await?;
         }
         Ok(())
     }
@@ -302,7 +294,8 @@ impl DataClient for QfexDataClient {
             &self.specs,
             &self.http,
             &self.sender,
-            &session.cancel,
+            &session.tasks.cancel,
+            &self.config.quarantined,
         )
     }
 
@@ -357,10 +350,7 @@ impl DataClient for QfexDataClient {
     }
 
     fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            cmd.book_type == BookType::L2_MBP,
-            "Qfex depth requires L2 MBP"
-        );
+        nt_dex_support::subscriptions::require_l2(cmd.book_type)?;
         let limit = cmd.depth.map_or(20, NonZeroUsize::get);
         anyhow::ensure!(limit <= 20, "Qfex explicit depth is capped at 20 levels");
         self.add_demand(
@@ -375,40 +365,17 @@ impl DataClient for QfexDataClient {
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
-        let client = request.client_id.unwrap_or(self.client_id);
-        self.definitions(request.request_id, move |instruments, received| {
-            Ok(DataResponse::Instruments(InstrumentsResponse::new(
-                request.request_id,
-                client,
-                venue(),
-                instruments,
-                datetime_to_unix_nanos(request.start),
-                datetime_to_unix_nanos(request.end),
-                received,
-                request.params,
-            )))
-        })
+        self.definitions(
+            request.request_id,
+            requests::instruments(request, self.client_id, venue())?,
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
-        let id = request.single_instrument_id()?;
-        let client = request.client_id.unwrap_or(self.client_id);
-        self.definitions(request.request_id, move |instruments, received| {
-            let instrument = instruments
-                .into_iter()
-                .find(|item| item.id() == id)
-                .with_context(|| format!("unknown Qfex instrument {id}"))?;
-            Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                request.request_id,
-                client,
-                id,
-                instrument,
-                datetime_to_unix_nanos(request.start),
-                datetime_to_unix_nanos(request.end),
-                received,
-                request.params,
-            ))))
-        })
+        self.definitions(
+            request.request_id,
+            requests::instrument(request, self.client_id)?,
+        )
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
@@ -440,8 +407,7 @@ impl DataClient for QfexDataClient {
             .specs
             .get(&id)
             .with_context(|| format!("unknown QFEX instrument {id}"))?;
-        let start = datetime_to_unix_nanos(request.start);
-        let end = datetime_to_unix_nanos(request.end);
+        let (start, end) = bounds(request.start, request.end)?;
         let limit = request.limit.map(NonZeroUsize::get);
         let client = request.client_id.unwrap_or(self.client_id);
         self.response(request.request_id, move |http| async move {
@@ -467,8 +433,7 @@ impl DataClient for QfexDataClient {
             .specs
             .get(&id)
             .with_context(|| format!("unknown QFEX instrument {id}"))?;
-        let start = datetime_to_unix_nanos(request.start);
-        let end = datetime_to_unix_nanos(request.end);
+        let (start, end) = bounds(request.start, request.end)?;
         let limit = request.limit.map(NonZeroUsize::get);
         let client = request.client_id.unwrap_or(self.client_id);
         self.response(request.request_id, move |http| async move {
