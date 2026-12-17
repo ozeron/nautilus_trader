@@ -2116,9 +2116,20 @@ impl LighterExecutionClient {
     /// A create this client signed and sent that the venue has not answered, claimed for
     /// resolution here, synchronously: the lost-create window opens now, before any venue read.
     /// `None` when it is not such a create, or a resolution is running.
+    ///
+    /// An unanswered IOC or market create is not claimed: its client index may be reused at the
+    /// venue once it is terminal, so the index lookups the window resolves by can name another
+    /// order. Upstream's receipt probe (`query_unanswered_create`) owns it: it reads the
+    /// create's own transaction by hash, takes the venue order ID from its receipt, and reports
+    /// only that terminal order and its trades.
     fn lost_create(&self, client_order_id: &ClientOrderId) -> Option<LostCreate> {
         let order = self.core.cache().order_owned(client_order_id)?;
-        if order.status() != OrderStatus::Submitted || self.dispatch.nonce_stream_ambiguous() {
+        if order.status() != OrderStatus::Submitted
+            || self.dispatch.nonce_stream_ambiguous()
+            || self
+                .dispatch
+                .ioc_create_pending(order.instrument_id(), *client_order_id)
+        {
             return None;
         }
         let signed = self.dispatch.order_identity(client_order_id)?.signed_create()?;

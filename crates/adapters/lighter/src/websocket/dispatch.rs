@@ -1782,6 +1782,19 @@ impl WsDispatchState {
         pending_position_by_hash(&self.pending_sendtx.lock(), connection_epoch, tx_hash).is_some()
     }
 
+    /// Whether an IOC or market create for this order is queued with no answer: rc11's receipt
+    /// probe (`query_unanswered_create`) recovers it, not the lost-create window.
+    pub(crate) fn ioc_create_pending(
+        &self,
+        instrument_id: InstrumentId,
+        client_order_id: ClientOrderId,
+    ) -> bool {
+        self.pending_sendtx
+            .lock()
+            .iter()
+            .any(|pending| pending.kind.is_ioc_create_for(instrument_id, client_order_id))
+    }
+
     /// Whether a tx is still queued with no answer that a `21104` resync from the venue's
     /// `nextNonce` could sign again: one on `refused`'s key at a lower nonce, outside its batch.
     /// For an unattributed refusal (`None`) its nonce is unknown, so any queued tx.

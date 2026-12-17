@@ -1189,10 +1189,14 @@ async fn a_cancelled_resolver_releases_the_window_and_raises_the_alarm() {
     let _ = lost.client.disconnect().await;
 }
 
-/// An unanswered IOC create is settled by the same nonce rule as any other create.
+/// An unanswered IOC create is not claimed by the lost-create window, even with the venue's
+/// `nextNonce` at its nonce: its client index may be reused once it is terminal, so only the
+/// upstream receipt probe resolves it, by its own transaction hash (`exec_client.rs`
+/// `test_query_recovers_unanswered_ioc_on_connected_socket`). No fence is signed, the window
+/// stays closed, nothing is reported on the nonce stream, and the IOC keeps its nonce.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unanswered_ioc_create_is_settled_the_same_way() {
+async fn an_unanswered_ioc_create_is_left_to_its_receipt_probe() {
     let mut system_rx = system_events();
     let (addr, state) = start_server().await;
     let mut config = build_config(addr);
@@ -1235,19 +1239,45 @@ async fn an_unanswered_ioc_create_is_settled_the_same_way() {
     await_send_tx_count(&state, before + 1).await;
     let create = send_tx_info(&state.send_txs().await[before]);
     let nonce = create["Nonce"].as_i64().unwrap();
+    let index = create["ClientOrderIndex"].as_i64().unwrap();
     state.next_nonce.store(nonce, Ordering::Release);
     let sent = state.send_txs().await.len();
+    let tx_calls = state.tx_calls.load(Ordering::Acquire);
 
     client.query_order(query(id)).unwrap();
-    let fence = next_fence(&state, sent).await;
-    assert_eq!(fence["Nonce"], nonce, "the fence takes the IOC create's nonce");
-    fence_executes(&state, &fence).await;
-    lost_reject(&mut rx, id, &create).await;
+    assert!(
+        !client.dispatch.lost_window_open(),
+        "an IOC create never opens the lost-create window"
+    );
+    // The receipt probe reads the create's own transaction by hash (not listed here).
+    wait_until_async(
+        || async { state.tx_calls.load(Ordering::Acquire) > tx_calls },
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(
+        next_order_event(&mut rx, Duration::from_millis(600))
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        sendtx_frames_after(&state.send_txs().await, sent),
+        vec![],
+        "no fence is signed at the IOC's nonce"
+    );
+    assert!(!client.dispatch.lost_window_open());
+    assert!(!client.dispatch.nonce_stream_ambiguous());
+    assert!(
+        nonce_stream(&mut system_rx, Duration::from_millis(200))
+            .await
+            .is_none(),
+        "no lost-create resolution ran"
+    );
     assert_eq!(
         cache.borrow().order(&id).unwrap().status(),
-        OrderStatus::Rejected
+        OrderStatus::Submitted
     );
-    resolved(&mut system_rx).await;
+    assert!(client.dispatch.create_submission_is_pending(&id, index, nonce));
     state.hold_send_tx_acks.store(false, Ordering::Release);
     client.disconnect().await.unwrap();
 }
