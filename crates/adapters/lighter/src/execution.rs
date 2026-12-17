@@ -2143,7 +2143,8 @@ impl LighterExecutionClient {
         let context = self
             .fanout_dispatch_context(self.credential.as_ref()?)
             .ok()?;
-        let window = self.dispatch.open_lost_window()?;
+        let mut window = self.dispatch.open_lost_window()?;
+        window.nonce_ready = Some((Arc::clone(&self.nonce_ready_connection_epoch), signed.epoch));
         Some(LostCreate {
             order,
             signed,

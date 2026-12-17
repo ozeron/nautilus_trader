@@ -1255,6 +1255,9 @@ pub(crate) struct WsDispatchState {
 pub(crate) struct LostWindow {
     dispatch: WsDispatchState,
     pub(crate) gate: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    // The client's nonce-ready epoch and the create's connection epoch, set by the resolver:
+    // [`LostWindow::finish`] marks the stream ready for that epoch before it releases the gate.
+    pub(crate) nonce_ready: Option<(Arc<AtomicU64>, u64)>,
     finished: bool,
     resolved: bool,
 }
@@ -1265,6 +1268,13 @@ impl LostWindow {
     /// accepted (before the window, in it, and `applied`). The resolved create leaves the queue
     /// owed its own answer, and the window closes; then the gate is released. Returns the nonce
     /// the stream resumes at and the create's queue entry.
+    ///
+    /// Setting the allocator from the venue with every other transaction on the key answered is
+    /// the nonce refresh a refresh refused or pending meanwhile was waiting for (a create held at
+    /// or above the venue's `nextNonce` refuses it). So, before the gate is released, the stream
+    /// is marked ready for the create's connection (`nonce_ready`), unless a queued transaction on
+    /// the key still holds a nonce at or above the resumed one. A refresh retry would otherwise
+    /// keep every command refused after the window and then write the allocator a second time.
     pub(crate) fn finish(
         &mut self,
         account_index: i64,
@@ -1297,6 +1307,15 @@ impl LostWindow {
             dispatch.answer_owed.lock().push((epoch, hash.to_string()));
             Some(pending)
         });
+        if let Some((ready, epoch)) = self.nonce_ready.take()
+            && !queue.iter().any(|pending| {
+                pending.api_key_index == api_key_index
+                    && pending.nonce >= next
+                    && pending.nonce_hold_until.is_some()
+            })
+        {
+            ready.store(epoch, Ordering::Release);
+        }
         dispatch.lost_window.store(false, Ordering::Release);
         drop(queue);
         self.finished = true;
@@ -1717,6 +1736,7 @@ impl WsDispatchState {
         Some(LostWindow {
             dispatch: self.clone(),
             gate: None,
+            nonce_ready: None,
             finished: false,
             resolved: false,
         })
@@ -7107,6 +7127,49 @@ mod tests {
         state.pending_sendtx.lock()[0].batch_id = Some("b".to_string());
         assert!(!state.older_sendtx_unanswered(Some(&refused(102, Some("b")))));
         assert!(state.older_sendtx_unanswered(Some(&refused(102, Some("c")))));
+    }
+
+    /// Finishing sets the allocator from the venue with nothing else in flight: a nonce refresh
+    /// refused meanwhile (the lost create held a nonce at or above `nextNonce`) is done, so the
+    /// stream is marked ready for the create's connection before the gate is released. Not while
+    /// a queued tx on the key still holds a nonce at or above the resumed one, and an unfinished
+    /// claim never marks it.
+    #[rstest]
+    fn a_finished_window_marks_the_nonce_stream_ready() {
+        const UNAVAILABLE: u64 = u64::MAX;
+        let state = WsDispatchState::new();
+        state.nonce_manager.refresh(7, 3, 100);
+        let ready = Arc::new(AtomicU64::new(UNAVAILABLE));
+        queued_tx(&state, 100, "aa");
+        let mut window = state.open_lost_window().unwrap();
+        window.nonce_ready = Some((Arc::clone(&ready), 1));
+        let (next, _) = window.finish(7, 3, 101, Some(100), Some((1, "aa"))).unwrap();
+        assert_eq!(next, 101);
+        assert_eq!(ready.load(Ordering::Acquire), 1, "the refresh the window did");
+        window.resolved();
+        drop(window);
+
+        // A tx on the key still holds the resumed nonce: the refresh stays pending.
+        let state = WsDispatchState::new();
+        state.nonce_manager.refresh(7, 3, 100);
+        let ready = Arc::new(AtomicU64::new(UNAVAILABLE));
+        queued_tx(&state, 100, "aa");
+        queued_tx(&state, 101, "bb");
+        let mut window = state.open_lost_window().unwrap();
+        window.nonce_ready = Some((Arc::clone(&ready), 1));
+        assert_eq!(window.finish(7, 3, 101, Some(100), Some((1, "aa"))).unwrap().0, 101);
+        assert_eq!(ready.load(Ordering::Acquire), UNAVAILABLE);
+        window.resolved();
+        drop(window);
+
+        // Dropped unfinished: the alarm, never ready.
+        let state = WsDispatchState::new();
+        let ready = Arc::new(AtomicU64::new(UNAVAILABLE));
+        let mut window = state.open_lost_window().unwrap();
+        window.nonce_ready = Some((Arc::clone(&ready), 1));
+        drop(window);
+        assert!(state.nonce_stream_ambiguous());
+        assert_eq!(ready.load(Ordering::Acquire), UNAVAILABLE);
     }
 
     /// A finished window reports `Connected` only once its outcome is marked dispatched; dropped
