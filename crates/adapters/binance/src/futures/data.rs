@@ -1026,15 +1026,19 @@ impl BinanceFuturesDataClient {
 
                     match (
                         parse_price(&liq_msg.order.price, "price"),
-                        parse_price(&liq_msg.order.average_price, "average_price"),
+                        // A weighted average can have sub-tick precision; retain Binance's ap.
+                        Price::from_str(&liq_msg.order.average_price)
+                            .map_err(|e| anyhow::anyhow!("invalid liquidation average_price: {e}")),
                         parse_quantity(&liq_msg.order.last_filled_qty, "last_filled_qty"),
                         parse_quantity(&liq_msg.order.accumulated_qty, "accumulated_qty"),
+                        parse_quantity(&liq_msg.order.original_qty, "original_qty"),
                     ) {
                         (
                             Ok(price),
                             Ok(average_price),
                             Ok(last_filled_qty),
                             Ok(accumulated_qty),
+                            Ok(original_qty),
                         ) => {
                             let liquidation = Arc::new(BinanceFuturesLiquidation::new(
                                 instrument.id(),
@@ -1043,6 +1047,8 @@ impl BinanceFuturesDataClient {
                                 average_price,
                                 last_filled_qty,
                                 accumulated_qty,
+                                original_qty,
+                                liq_msg.order.trade_time,
                                 ts_event,
                                 ts_init,
                             ));
@@ -1069,15 +1075,16 @@ impl BinanceFuturesDataClient {
                                 );
                             }
                         }
-                        (p, ap, lq, aq) => {
+                        (p, ap, lq, aq, oq) => {
                             log::warn!(
                                 "Failed to parse Binance liquidation {}: price={:?} avg={:?} \
-                                last_qty={:?} accumulated_qty={:?}",
+                                last_qty={:?} accumulated_qty={:?} original_qty={:?}",
                                 liq_msg.order.symbol,
                                 p.err(),
                                 ap.err(),
                                 lq.err(),
                                 aq.err(),
+                                oq.err(),
                             );
                         }
                     }

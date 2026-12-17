@@ -203,8 +203,12 @@ pub struct BinanceFuturesLiquidation {
     pub average_price: Price,
     /// The last filled quantity.
     pub last_filled_qty: Quantity,
-    /// The cumulative filled quantity.
+    /// The cumulative filled quantity (Binance `o.z`).
     pub accumulated_qty: Quantity,
+    /// The original order quantity (Binance `o.q`).
+    pub original_qty: Quantity,
+    /// The exchange trade clock in milliseconds (Binance `o.T`), distinct from `E`.
+    pub trade_time: i64,
     /// UNIX timestamp (nanoseconds) when the data event occurred.
     pub ts_event: UnixNanos,
     /// UNIX timestamp (nanoseconds) when the instance was initialized.
@@ -553,7 +557,11 @@ mod tests {
 
         let schema = BinanceFuturesLiquidation::get_schema(None);
 
-        assert_eq!(schema.fields().len(), 8);
+        assert_eq!(schema.fields().len(), 10);
+        assert_eq!(
+            schema.field_with_name("trade_time").unwrap().data_type(),
+            &DataType::Int64,
+        );
         assert_eq!(schema.field(0).name(), "instrument_id");
         assert!(matches!(
             schema.field(0).data_type(),
@@ -569,6 +577,7 @@ mod tests {
             "average_price",
             "last_filled_qty",
             "accumulated_qty",
+            "original_qty",
         ] {
             assert_eq!(
                 schema.field_with_name(field_name).unwrap().data_type(),
@@ -587,6 +596,8 @@ mod tests {
             Price::from("65431.50"),
             Quantity::from("0.250"),
             Quantity::from("1.500"),
+            Quantity::from("2.000"),
+            1568014460893,
             UnixNanos::from(3),
             UnixNanos::from(4),
         );
@@ -682,6 +693,8 @@ mod tests {
             Price::from("65431.50"),
             Quantity::from("0.250"),
             Quantity::from("1.500"),
+            Quantity::from("2.000"),
+            1568014460893,
             UnixNanos::from(3),
             UnixNanos::from(4),
         );
@@ -757,6 +770,8 @@ mod tests {
             Price::from("65431.50"),
             Quantity::from("0.250"),
             Quantity::from("1.500"),
+            Quantity::from("2.000"),
+            1568014460893,
             UnixNanos::from(100),
             UnixNanos::from(101),
         );

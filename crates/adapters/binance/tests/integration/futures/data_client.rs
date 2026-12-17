@@ -474,11 +474,11 @@ async fn handle_ws_connection(mut socket: WebSocket, state: DataTestServerState)
                                 "f": "IOC",
                                 "q": "0.003",
                                 "p": "50000.10",
-                                "ap": "50000.20",
+                                "ap": "50000.20123456",
                                 "X": "FILLED",
                                 "l": last_filled_qty,
                                 "z": "0.003",
-                                "T": 1_700_000_000_000_i64
+                                "T": 1_699_999_999_997_i64
                             }
                         });
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4706,6 +4706,13 @@ async fn test_subscribe_custom_liquidations_all_market() {
                     .is_some_and(|liq| {
                         liq.instrument_id == InstrumentId::from("BTCUSDT-PERP.BINANCE")
                             && custom.data_type == data_type
+                            && liq.ts_event.as_u64() == 1_700_000_000_000_000_000
+                            && liq.trade_time == 1_699_999_999_997
+                            && liq.side == OrderSide::Sell
+                            && liq.original_qty.to_string() == "0.003"
+                            && liq.last_filled_qty.to_string() == "0.002"
+                            && liq.accumulated_qty.to_string() == "0.003"
+                            && liq.average_price.to_string() == "50000.20123456"
                     })
             });
             async move { found }
