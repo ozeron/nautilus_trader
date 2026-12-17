@@ -100,6 +100,20 @@ jobs:
         if: runner.os == 'Linux'
         run: echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
 
+      # The fat-LTO link of nautilus-pyo3 exceeds a hosted runner's 16 GB RAM; free-disk-space
+      # also removed the image's swap (run 50182410324: runner shutdown during that link).
+      - name: Add swap for the LTO link (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile
+          sudo fallocate -l 24G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h /
+
       - name: Set desk wheel version
         working-directory: ${{ env.PACKAGE_DIR }}
         env:
