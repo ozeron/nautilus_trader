@@ -116,7 +116,10 @@ use crate::{
             parse_optional_millis_to_nanos, parse_price_from_ticks, parse_quantity_from_ticks,
             quantity_from_decimal,
         },
-        rate_limit::{LighterTxRateLimiter, await_tx_quota, build_tx_rate_limiter, resolve_quota},
+        rate_limit::{
+            LighterTxRateLimiter, await_cancel_quota, await_tx_quota, build_cancel_rate_limiter,
+            build_tx_rate_limiter, resolve_quota,
+        },
         symbol::{
             MARKET_ID_INFO_KEY, MarketRegistry, format_venue_symbol,
             product_type_from_instrument_id,
@@ -245,6 +248,7 @@ pub struct LighterExecutionClient {
     ws_client: LighterWebSocketClient,
     instrument_subscription: Option<InstrumentSubscription>,
     tx_rate_limiter: Arc<LighterTxRateLimiter>,
+    cancel_rate_limiter: Arc<LighterTxRateLimiter>,
     tx_send_sequencer: TxSendSequencer,
     nonce_submission_gate: Arc<tokio::sync::RwLock<()>>,
     nonce_ready_connection_epoch: Arc<AtomicU64>,
@@ -336,6 +340,10 @@ impl LighterExecutionClient {
         // One transaction limiter shared across the HTTP and WebSocket sendTx
         // paths so their combined rate honors the single per-account venue bucket.
         let tx_rate_limiter = build_tx_rate_limiter(config.sendtx_quota_per_min);
+        // Single CancelOrder transactions have their own venue bucket of the
+        // same size; a burst of creates must not delay cancels.
+        let cancel_rate_limiter =
+            build_cancel_rate_limiter(config.cancel_quota_per_min, config.sendtx_quota_per_min);
 
         let raw_http = LighterRawHttpClient::new_with_quotas(
             config.environment,
@@ -387,6 +395,7 @@ impl LighterExecutionClient {
             ws_client,
             instrument_subscription: None,
             tx_rate_limiter,
+            cancel_rate_limiter,
             tx_send_sequencer: TxSendSequencer::new(),
             nonce_submission_gate: Arc::new(tokio::sync::RwLock::new(())),
             nonce_ready_connection_epoch: Arc::new(AtomicU64::new(0)),
@@ -2126,6 +2135,7 @@ impl LighterExecutionClient {
             registry: Arc::clone(&self.registry),
             ws_client: self.ws_client.clone(),
             tx_rate_limiter: Arc::clone(&self.tx_rate_limiter),
+            cancel_rate_limiter: Arc::clone(&self.cancel_rate_limiter),
             tx_send_sequencer: self.tx_send_sequencer.clone(),
             nonce_submission_gate: Arc::clone(&self.nonce_submission_gate),
             nonce_ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
@@ -3446,6 +3456,7 @@ struct FanoutDispatchContext {
     registry: Arc<MarketRegistry>,
     ws_client: LighterWebSocketClient,
     tx_rate_limiter: Arc<LighterTxRateLimiter>,
+    cancel_rate_limiter: Arc<LighterTxRateLimiter>,
     tx_send_sequencer: TxSendSequencer,
     nonce_submission_gate: Arc<tokio::sync::RwLock<()>>,
     nonce_ready_connection_epoch: Arc<AtomicU64>,
@@ -4347,7 +4358,7 @@ impl FanoutDispatchContext {
     ) {
         let connection_epoch = prepared.send_reservation.connection_epoch;
         prepared.send_reservation.wait_for_turn().await;
-        await_tx_quota(&self.tx_rate_limiter).await;
+        await_cancel_quota(&self.cancel_rate_limiter).await;
         self.enqueue_cancel_order(&prepared, emit_cancel_rejected);
         let result = self
             .ws_client
@@ -14041,6 +14052,7 @@ mod tests {
             market_order_slippage_bps: 50,
             rest_quota_per_min: None,
             sendtx_quota_per_min: None,
+            cancel_quota_per_min: None,
             transport_backend: TransportBackend::default(),
             use_gtd,
             scheduled_cancel_timeout_secs: None,

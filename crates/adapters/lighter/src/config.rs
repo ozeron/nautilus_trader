@@ -281,10 +281,16 @@ pub struct LighterExecutionClientConfig {
     /// Standard accounts must budget combined REST and transaction traffic.
     pub rest_quota_per_min: Option<u32>,
     /// Optional transaction quota (req/min), independent of `rest_quota_per_min`.
-    /// `None` or 0 uses 60. HTTP and WebSocket sends share this limiter, including trading,
-    /// startup integrator approval, and scheduled cancellation. Low quotas can delay arming
-    /// and renewal; Standard accounts must budget combined REST and transaction traffic.
+    /// `None` or 0 uses 60. HTTP and WebSocket sends share this limiter, including creates,
+    /// modifies, cancel-all, batches, startup integrator approval, and scheduled cancellation.
+    /// Low quotas can delay arming and renewal; Standard accounts must budget combined REST and
+    /// transaction traffic.
     pub sendtx_quota_per_min: Option<u32>,
+    /// Optional single-cancel quota (req/min) for the separate venue cancel bucket.
+    /// `None` or 0 follows `sendtx_quota_per_min` (the venue gives single cancels their own
+    /// per-minute bucket of the same size). Creates, modifies, cancel-all, batches, and
+    /// scheduled-cancel renewal stay in the main transaction bucket.
+    pub cancel_quota_per_min: Option<u32>,
     /// WebSocket transport backend.
     #[builder(default)]
     pub transport_backend: TransportBackend,
@@ -322,6 +328,7 @@ nautilus_core::impl_pyo3_config_getters!(LighterExecutionClientConfig {
     market_order_slippage_bps: u32,
     rest_quota_per_min: Option<u32>,
     sendtx_quota_per_min: Option<u32>,
+    cancel_quota_per_min: Option<u32>,
     transport_backend: TransportBackend,
     use_gtd: bool,
     scheduled_cancel_timeout_secs: Option<u64>,
@@ -874,6 +881,7 @@ mod tests {
             market_order_slippage_bps: 50,
             rest_quota_per_min: None,
             sendtx_quota_per_min: None,
+            cancel_quota_per_min: None,
             transport_backend: TransportBackend::default(),
             use_gtd: true,
             scheduled_cancel_timeout_secs: None,
@@ -883,6 +891,16 @@ mod tests {
 
         assert!(dbg_out.contains(REDACTED));
         assert!(!dbg_out.contains(PRIVATE_KEY_HEX));
+    }
+
+    #[rstest]
+    fn exec_config_cancel_quota_defaults_to_none_and_round_trips() {
+        let defaults = LighterExecutionClientConfig::default();
+        assert_eq!(defaults.cancel_quota_per_min, None);
+
+        let configured: LighterExecutionClientConfig =
+            toml::from_str("cancel_quota_per_min = 4000").unwrap();
+        assert_eq!(configured.cancel_quota_per_min, Some(4_000));
     }
 
     #[rstest]

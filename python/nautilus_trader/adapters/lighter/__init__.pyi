@@ -113,6 +113,8 @@ class LighterExecutionClientConfig:
     @property
     def sendtx_quota_per_min(self) -> int | None: ...
     @property
+    def cancel_quota_per_min(self) -> int | None: ...
+    @property
     def transport_backend(self) -> network.TransportBackend: ...
     @property
     def use_gtd(self) -> bool: ...
@@ -135,6 +137,7 @@ class LighterExecutionClientConfig:
         market_order_slippage_bps: int | None = None,
         rest_quota_per_min: int | None = None,
         sendtx_quota_per_min: int | None = None,
+        cancel_quota_per_min: int | None = None,
         transport_backend: network.TransportBackend | None = None,
         deployment: LighterDeployment | None = None,
         venue: model.Venue | None = None,

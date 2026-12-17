@@ -19,9 +19,11 @@
 //!
 //! REST reads draw on a per-client read quota. Transactions (`sendTx` /
 //! `sendTxBatch`) are metered in one venue bucket per L1 address regardless of
-//! transport. Single orders and cancellation batches use WebSocket; HTTP
-//! submissions share the same [`LighterTxRateLimiter`] to pace both transports
-//! together.
+//! transport. Single `CancelOrder` transactions have their own venue bucket of
+//! the same size (`lighter:tx:cancel`); creates, modifies, cancel-all, batches,
+//! and scheduled-cancel renewal stay in the main `lighter:tx` bucket. Single
+//! orders and cancellation batches use WebSocket; HTTP submissions share the
+//! main [`LighterTxRateLimiter`] to pace both transports together.
 //!
 //! # WebSocket client messages
 //!
@@ -69,6 +71,14 @@ pub const LIGHTER_REST_BUCKET: &str = "lighter:rest";
 /// [`LighterTxRateLimiter`] keyed on this so their combined rate stays under the
 /// single venue limit.
 pub const LIGHTER_TX_BUCKET: &str = "lighter:tx";
+
+/// Rate-limit bucket key for single `CancelOrder` transactions.
+///
+/// The venue gives single cancels their own per-minute bucket, the same size as
+/// the main transaction bucket, so they do not queue behind creates. Creates,
+/// modifies, cancel-all, batches, and scheduled-cancel renewal stay on
+/// [`LIGHTER_TX_BUCKET`].
+pub const LIGHTER_TX_CANCEL_BUCKET: &str = "lighter:tx:cancel";
 
 /// Rate-limit bucket key for non-transaction WebSocket client messages.
 pub const LIGHTER_WS_MESSAGE_BUCKET: &str = "lighter:ws:messages";
@@ -139,6 +149,15 @@ pub fn resolve_quota(per_min: Option<u32>) -> Quota {
         .map_or(*LIGHTER_REST_QUOTA, Quota::per_minute)
 }
 
+/// Resolves the single-cancel quota. An explicit `cancel_quota_per_min` wins;
+/// otherwise the bucket matches the main transaction quota because the venue
+/// gives both buckets the same size. Unset or zero everywhere falls back to the
+/// standard 60 req/min.
+#[must_use]
+pub fn resolve_cancel_quota(cancel_per_min: Option<u32>, sendtx_per_min: Option<u32>) -> Quota {
+    resolve_quota(cancel_per_min.filter(|&n| n > 0).or(sendtx_per_min))
+}
+
 /// Builds the shared transaction limiter from a `sendtx_quota_per_min` override,
 /// keyed on [`LIGHTER_TX_BUCKET`]. Unset or zero falls back to the standard
 /// 60 req/min.
@@ -150,6 +169,24 @@ pub fn build_tx_rate_limiter(sendtx_per_min: Option<u32>) -> Arc<LighterTxRateLi
     ))
 }
 
+/// Builds the single-cancel limiter, keyed on [`LIGHTER_TX_CANCEL_BUCKET`].
+///
+/// Its quota defaults to the main transaction quota (the venue sizes both
+/// buckets the same) unless `cancel_quota_per_min` overrides it.
+#[must_use]
+pub fn build_cancel_rate_limiter(
+    cancel_per_min: Option<u32>,
+    sendtx_per_min: Option<u32>,
+) -> Arc<LighterTxRateLimiter> {
+    Arc::new(RateLimiter::new_with_quota(
+        None,
+        vec![(
+            Ustr::from(LIGHTER_TX_CANCEL_BUCKET),
+            resolve_cancel_quota(cancel_per_min, sendtx_per_min),
+        )],
+    ))
+}
+
 /// Awaits transaction-bucket capacity before a `sendTx` on either transport.
 ///
 /// Paces in the caller's task before the frame is enqueued, so neither the HTTP
@@ -157,6 +194,16 @@ pub fn build_tx_rate_limiter(sendtx_per_min: Option<u32>) -> Arc<LighterTxRateLi
 pub async fn await_tx_quota(limiter: &LighterTxRateLimiter) {
     limiter
         .await_keys_ready(Some(&[Ustr::from(LIGHTER_TX_BUCKET)]))
+        .await;
+}
+
+/// Awaits single-cancel bucket capacity before a `CancelOrder` `sendTx`.
+///
+/// Single cancels use their own venue bucket so a burst of creates never delays
+/// them.
+pub async fn await_cancel_quota(limiter: &LighterTxRateLimiter) {
+    limiter
+        .await_keys_ready(Some(&[Ustr::from(LIGHTER_TX_CANCEL_BUCKET)]))
         .await;
 }
 
@@ -188,6 +235,55 @@ mod tests {
             let limiter = build_tx_rate_limiter(sendtx);
             assert!(limiter.check_key(&key).is_ok());
         }
+    }
+
+    #[rstest]
+    fn test_cancel_quota_defaults_to_tx_quota() {
+        let expected = Quota::per_minute(NonZeroU32::new(4_000).unwrap());
+        assert_eq!(resolve_cancel_quota(None, Some(4_000)), expected);
+        assert_eq!(resolve_cancel_quota(Some(0), Some(4_000)), expected);
+    }
+
+    #[rstest]
+    fn test_cancel_quota_uses_override_or_standard_default() {
+        let override_quota = Quota::per_minute(NonZeroU32::new(7).unwrap());
+        assert_eq!(resolve_cancel_quota(Some(7), Some(4_000)), override_quota);
+        assert_eq!(
+            resolve_cancel_quota(None, None),
+            *LIGHTER_REST_QUOTA,
+            "both unset falls back to the standard 60/min"
+        );
+    }
+
+    #[rstest]
+    fn test_build_cancel_rate_limiter_handles_unset_zero_and_override() {
+        let key = Ustr::from(LIGHTER_TX_CANCEL_BUCKET);
+
+        for (cancel, sendtx) in [
+            (None, None),
+            (Some(0), Some(0)),
+            (Some(4_000), Some(4_000)),
+            (Some(4_000), None),
+        ] {
+            let limiter = build_cancel_rate_limiter(cancel, sendtx);
+            assert!(limiter.check_key(&key).is_ok());
+        }
+    }
+
+    #[rstest]
+    fn test_exhausted_tx_bucket_leaves_cancel_bucket_ready() {
+        let tx_limiter = build_tx_rate_limiter(Some(1));
+        let cancel_limiter = build_cancel_rate_limiter(Some(1), Some(1));
+        let tx = Ustr::from(LIGHTER_TX_BUCKET);
+        let cancel = Ustr::from(LIGHTER_TX_CANCEL_BUCKET);
+
+        assert!(tx_limiter.check_key(&tx).is_ok());
+        assert!(tx_limiter.check_key(&tx).is_err(), "main bucket exhausted");
+        assert!(
+            cancel_limiter.check_key(&cancel).is_ok(),
+            "cancel bucket is independent of the exhausted main bucket"
+        );
+        assert!(cancel_limiter.check_key(&cancel).is_err());
     }
 
     #[rstest]

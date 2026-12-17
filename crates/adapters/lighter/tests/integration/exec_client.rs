@@ -1121,6 +1121,7 @@ fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
         market_order_slippage_bps: 50,
         rest_quota_per_min: None,
         sendtx_quota_per_min: None,
+        cancel_quota_per_min: None,
         transport_backend: TransportBackend::default(),
         use_gtd: true,
         scheduled_cancel_timeout_secs: None,
@@ -15618,3 +15619,6 @@ mod inflight_cancel;
 
 #[path = "lost_create.rs"]
 mod lost_create;
+
+#[path = "rate_bucket.rs"]
+mod rate_bucket;
