@@ -178,14 +178,14 @@ impl LighterLimiterWaits {
 
     fn record_create(&self, waited: Duration) {
         let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
-        let _ = self.create_ns.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        let _ = self.create_ns.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             Some(current.saturating_add(nanos))
         });
     }
 
     fn record_cancel(&self, waited: Duration) {
         let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
-        let _ = self.cancel_ns.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        let _ = self.cancel_ns.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             Some(current.saturating_add(nanos))
         });
     }
