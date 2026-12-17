@@ -1,0 +1,205 @@
+# Desk fork wheels: cp313 wheels of one fork commit, published as GitHub Release `desk-<sha12>`.
+#
+# The wheel version is `<python/pyproject.toml version>+desk.<sha12>`, so its bytes never share a
+# name with the PyPI release of the same base version. Releases are write-once: a rerun for a
+# commit that already has a release fails instead of replacing assets consumers have hashed.
+#
+# - Tag push `desk-*`: builds the tagged commit (it must contain this file).
+# - workflow_dispatch with `sha`: builds that commit with this workflow from the dispatched ref,
+#   so a commit older than this file (e.g. a pinned NT_FORK_SHA) can be released unchanged.
+name: desk-wheels
+
+on:
+  push:
+    tags: ["desk-*"]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full 40-hex fork commit to build (empty = the dispatched commit)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desk-wheels-${{ inputs.sha || github.sha }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.13"
+  PACKAGE_DIR: python
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      sha12: ${{ steps.plan.outputs.sha12 }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - name: Resolve commit and release tag
+        id: plan
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          EVENT_SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          sha="${INPUT_SHA:-$EVENT_SHA}"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sha must be a full 40-hex commit, got '$sha'"; exit 1
+          fi
+          tag="desk-${sha:0:12}"
+          if [[ "$REF_TYPE" == tag && "$REF_NAME" != "$tag" && -z "$INPUT_SHA" ]]; then
+            echo "::notice::tag $REF_NAME builds $sha; release tag is $tag"
+          fi
+          printf 'sha=%s\nsha12=%s\ntag=%s\n' "$sha" "${sha:0:12}" "$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    name: build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc 2.35 host: maturin tags the wheel manylinux_2_34, as upstream's PyPI wheels.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+          - name: linux-aarch64
+            os: ubuntu-22.04-arm
+          - name: macos-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_BACKTRACE: 1
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - name: Checkout fork commit
+        # https://github.com/actions/checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      # Upstream's setup: toolchain from rust-toolchain.toml, Python, uv, disk space, apt deps.
+      - name: Common setup
+        uses: ./.github/actions/common-setup
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          free-disk-space: "true"
+          free-disk-space-max-build: ${{ runner.os == 'Linux' && 'true' || 'false' }}
+          rust-cache-enabled: "false"
+          uv-cache-enabled: "false"
+
+      - name: Limit Cargo build jobs on GitHub-hosted Linux runners
+        if: runner.os == 'Linux'
+        run: echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+
+      - name: Set desk wheel version
+        working-directory: ${{ env.PACKAGE_DIR }}
+        env:
+          SHA12: ${{ needs.plan.outputs.sha12 }}
+        run: |
+          base="$(grep '^version = ' pyproject.toml | cut -d '"' -f2)"
+          PUBLISH_WHEEL_VERSION="${base}+desk.${SHA12}" GITHUB_REF_NAME=desk \
+            bash ../scripts/ci/update-pyproject-version.sh
+          grep '^version = ' pyproject.toml
+
+      - name: Build wheel
+        working-directory: ${{ env.PACKAGE_DIR }}
+        run: |
+          start=$(date +%s)
+          bash ../scripts/package-version.sh --check > /dev/null
+          MATURIN_VERSION="$(bash ../scripts/maturin-version.bash)"
+          uv run --no-project --no-build --with "maturin==${MATURIN_VERSION}" -- \
+            maturin build --locked --release --out ../dist
+          echo "BUILD_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
+          ls -l ../dist
+
+      - name: Smoke test the wheel
+        env:
+          SHA12: ${{ needs.plan.outputs.sha12 }}
+        run: |
+          uv venv --python "$UV_PYTHON" /tmp/smoke
+          VIRTUAL_ENV=/tmp/smoke uv pip install --no-deps dist/*.whl
+          cd /tmp
+          /tmp/smoke/bin/python - <<'PY'
+          import os
+          import nautilus_trader
+          from nautilus_trader.adapters.lighter import LighterExecutionClientConfig
+          from nautilus_trader.model import AccountId
+
+          want = "+desk." + os.environ["SHA12"]
+          assert nautilus_trader.__version__.endswith(want), nautilus_trader.__version__
+          config = LighterExecutionClientConfig(
+              account_id=AccountId("LIGHTER-001"), cancel_quota_per_min=4000
+          )
+          assert config.cancel_quota_per_min == 4000
+          print("smoke ok", nautilus_trader.__version__)
+          PY
+
+      - name: Record build time
+        run: |
+          echo "${{ matrix.name }} build_seconds=${BUILD_SECONDS}" | tee dist/build-time-${{ matrix.name }}.txt
+          echo "${{ matrix.name }}: maturin build ${BUILD_SECONDS}s" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload wheel
+        # https://github.com/actions/upload-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download wheels
+        # https://github.com/actions/download-artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          cd dist
+          ls -l
+          cat build-time-*.txt > build-times.txt
+          rm build-time-*.txt
+          count=$(ls *.whl | wc -l)
+          [[ "$count" -eq 3 ]] || { echo "::error::expected 3 wheels, got $count"; exit 1; }
+          sha256sum *.whl > SHA256SUMS
+          cat SHA256SUMS build-times.txt
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::error::release $TAG already exists; desk releases are write-once"; exit 1
+          fi
+          {
+            echo "cp313 wheels of fork commit \`$SHA\` (run ${{ github.run_id }})."
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+            echo
+            echo 'Build times (maturin build, seconds):'
+            echo '```'
+            cat build-times.txt
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" --target "$SHA" --title "$TAG" --notes-file notes.md \
+            *.whl SHA256SUMS
