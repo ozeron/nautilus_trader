@@ -18,7 +18,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -37,12 +37,12 @@ use nautilus_common::{
             InstrumentsResponse, RequestBars, RequestBookDepth, RequestBookSnapshot,
             RequestFundingRates, RequestInstrument, RequestInstruments, RequestQuotes,
             RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
-            SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
+            SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
             TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
-            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrument,
-            UnsubscribeInstrumentStatus, UnsubscribeMarkPrices, UnsubscribeQuotes,
-            UnsubscribeTrades,
+            UnsubscribeCustomData, UnsubscribeFundingRates, UnsubscribeIndexPrices,
+            UnsubscribeInstrument, UnsubscribeInstrumentStatus, UnsubscribeMarkPrices,
+            UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
@@ -56,7 +56,7 @@ use nautilus_live::{
     task::{TaskGroup, TaskGroupGuard, TaskJoinOutcome, TaskSlot, finish_task},
 };
 use nautilus_model::{
-    data::{Data, InstrumentStatus, TradeTick},
+    data::{CustomData, Data, DataType, InstrumentStatus, TradeTick},
     enums::{BookType, MarketStatusAction},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -71,6 +71,7 @@ use crate::{
         symbol::MarketRegistry,
     },
     config::{LighterDataClientConfig, validate_proxy_url},
+    data_types::{LIGHTER_PUBLIC_TRADE, register_lighter_custom_data},
     http::{
         client::{LighterHttpClient, LighterRawHttpClient},
         parse::parse_l2_order_book_snapshot,
@@ -119,6 +120,9 @@ pub struct LighterDataClient {
     market_stats_subscriptions: Arc<DashMap<InstrumentId, MarketStatsSubscription>>,
     market_stats_subscription_generations: Arc<DashMap<InstrumentId, u64>>,
     next_market_stats_subscription_generation: AtomicU64,
+    // `LighterPublicTrade` subscriptions (all markets). The prints ride on the trade channels
+    // that `subscribe_trades` opens; while this is zero they are dropped.
+    public_trade_refs: Arc<AtomicUsize>,
 }
 
 impl LighterDataClient {
@@ -183,6 +187,7 @@ impl LighterDataClient {
             market_stats_subscriptions: Arc::new(DashMap::new()),
             market_stats_subscription_generations: Arc::new(DashMap::new()),
             next_market_stats_subscription_generation: AtomicU64::new(1),
+            public_trade_refs: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -422,6 +427,8 @@ impl LighterDataClient {
         let cancellation_token = self.cancellation_token.clone();
         let data_sender = self.data_sender.clone();
         let market_stats_subscriptions = Arc::clone(&self.market_stats_subscriptions);
+        let public_trade_refs = Arc::clone(&self.public_trade_refs);
+        let public_trade_type = DataType::new(LIGHTER_PUBLIC_TRADE, None, None);
 
         let future = async move {
             log::debug!("Lighter WebSocket consumption loop started");
@@ -442,6 +449,19 @@ impl LighterDataClient {
                                         .send(DataEvent::Data(Data::Trade(trade)))
                                     {
                                         log::error!("Failed to send trade tick: {e}");
+                                    }
+                                }
+                            }
+                            Some(NautilusWsMessage::PublicTrades(trades)) => {
+                                if public_trade_refs.load(Ordering::Acquire) > 0 {
+                                    for trade in trades {
+                                        let data = Data::Custom(CustomData::new(
+                                            Arc::new(trade),
+                                            public_trade_type.clone(),
+                                        ));
+                                        if let Err(e) = data_sender.send(DataEvent::Data(data)) {
+                                            log::error!("Failed to send Lighter public trade: {e}");
+                                        }
                                     }
                                 }
                             }
@@ -1233,6 +1253,37 @@ impl DataClient for LighterDataClient {
 
             Ok(())
         })
+    }
+
+    fn subscribe(&mut self, cmd: SubscribeCustomData) -> anyhow::Result<()> {
+        let data_type = cmd.data_type.type_name();
+        anyhow::ensure!(
+            data_type == LIGHTER_PUBLIC_TRADE,
+            "unsupported Lighter custom data type {data_type}",
+        );
+        anyhow::ensure!(
+            cmd.data_type.metadata().is_none() && cmd.data_type.identifier().is_none(),
+            "{LIGHTER_PUBLIC_TRADE} covers every market with a trade subscription; \
+             subscribe without metadata or identifier",
+        );
+        register_lighter_custom_data();
+        self.public_trade_refs.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn unsubscribe(&mut self, cmd: &UnsubscribeCustomData) -> anyhow::Result<()> {
+        let data_type = cmd.data_type.type_name();
+        anyhow::ensure!(
+            data_type == LIGHTER_PUBLIC_TRADE,
+            "unsupported Lighter custom data type {data_type}",
+        );
+        // Commands arrive one at a time (`&mut self`), so the check and the decrement agree.
+        anyhow::ensure!(
+            self.public_trade_refs.load(Ordering::Acquire) > 0,
+            "no {LIGHTER_PUBLIC_TRADE} subscription to remove",
+        );
+        self.public_trade_refs.fetch_sub(1, Ordering::AcqRel);
+        Ok(())
     }
 
     fn subscribe_trades(&mut self, subscription: SubscribeTrades) -> anyhow::Result<()> {

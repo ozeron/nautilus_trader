@@ -64,6 +64,8 @@ pub(crate) const TX_ID_PREFIX: &str = "tx:";
 #[derive(Clone, Debug)]
 pub enum NautilusWsMessage {
     Trades(Vec<TradeTick>),
+    /// The same prints as `Trades`, with the venue execution clock and order identities.
+    PublicTrades(Vec<crate::data_types::LighterPublicTrade>),
     Quote(QuoteTick),
     Deltas(OrderBookDeltas),
     Depth(Box<OrderBookDepth>),

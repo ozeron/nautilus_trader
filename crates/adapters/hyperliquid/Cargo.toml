@@ -104,7 +104,7 @@ pyo3-stub-gen = { workspace = true, optional = true }
 nt-dex-grvt = { path = "../grvt" }
 nt-dex-qfex = { path = "../qfex" }
 nautilus-binance = { workspace = true, features = ["arrow"] }
-nautilus-lighter = { workspace = true }
+nautilus-lighter = { workspace = true, features = ["arrow"] }
 nautilus-okx = { workspace = true }
 nautilus-execution = { workspace = true }
 nautilus-live = { workspace = true, features = ["node", "test-support"] }

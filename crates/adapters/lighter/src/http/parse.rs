@@ -437,7 +437,7 @@ fn aggregate_order_levels(
         .collect()
 }
 
-fn aggressor_side_from_is_maker_ask(is_maker_ask: bool) -> AggressorSide {
+pub(crate) fn aggressor_side_from_is_maker_ask(is_maker_ask: bool) -> AggressorSide {
     if is_maker_ask {
         AggressorSide::Buy
     } else {

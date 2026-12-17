@@ -21,6 +21,7 @@ crate-type = ["rlib"]
 
 [features]
 default = ["high-precision"]
+arrow = ["dep:arrow", "dep:nautilus-serialization", "nautilus-serialization/arrow"]
 fuzz = ["nautilus-live/fuzz"]
 examples = [
   "dep:serde_urlencoded",
@@ -70,11 +71,13 @@ nautilus-execution = { workspace = true }
 nautilus-live = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-network = { workspace = true, features = ["transport-sockudo"] }
+nautilus-serialization = { workspace = true, optional = true }
 nautilus-system = { workspace = true, optional = true }
 
 ahash = { workspace = true }
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
+arrow = { workspace = true, optional = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 bon = { workspace = true }

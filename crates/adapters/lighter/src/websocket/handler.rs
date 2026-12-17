@@ -1861,18 +1861,26 @@ impl FeedHandler {
         };
 
         let mut ticks = Vec::with_capacity(trades.len() + liquidation_trades.len());
+        let mut public = Vec::with_capacity(ticks.capacity());
         for trade in trades.iter().chain(liquidation_trades.iter()) {
             match parse_ws_trade_tick(trade, instrument.value(), ts_init) {
                 Ok(tick) => ticks.push(tick),
                 Err(e) => log::error!("Error parsing Lighter trade tick: {e}"),
             }
+            match crate::data_types::parse_public_trade(trade, instrument.value(), ts_init) {
+                Ok(print) => public.push(print),
+                Err(e) => log::error!("Error parsing Lighter public trade: {e}"),
+            }
         }
 
-        if ticks.is_empty() {
-            Vec::new()
-        } else {
-            vec![NautilusWsMessage::Trades(ticks)]
+        let mut messages = Vec::with_capacity(2);
+        if !ticks.is_empty() {
+            messages.push(NautilusWsMessage::Trades(ticks));
         }
+        if !public.is_empty() {
+            messages.push(NautilusWsMessage::PublicTrades(public));
+        }
+        messages
     }
 
     fn handle_market_stats(

@@ -1689,6 +1689,7 @@ impl LighterExecutionClient {
                             // with the data client (no production caller does).
                             Some(
                                 NautilusWsMessage::Trades(_)
+                                | NautilusWsMessage::PublicTrades(_)
                                 | NautilusWsMessage::Quote(_)
                                 | NautilusWsMessage::Deltas(_)
                                 | NautilusWsMessage::Depth(_)
