@@ -21,12 +21,13 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
-    any::Any,
+    any::{Any, TypeId},
     borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     fmt::Debug,
     fs::{self, File, OpenOptions, TryLockError},
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     rc::Rc,
@@ -39,7 +40,7 @@ use std::{
 
 use ahash::AHashMap;
 use datafusion::arrow::{
-    array::{ArrayRef, BooleanArray, DictionaryArray},
+    array::{ArrayRef, BooleanArray, DictionaryArray, Int32Array, StringArray},
     compute::{concat_batches, filter_record_batch, not},
     datatypes::{DataType, Field, Int32Type, Schema, SchemaRef},
     error::ArrowError,
@@ -70,13 +71,16 @@ use nautilus_model::{
         OrderTriggered, OrderUpdated, PositionAdjusted, PositionChanged, PositionClosed,
         PositionEvent, PositionOpened, PositionSnapshot,
     },
+    identifiers::InstrumentId,
     instruments::{InstrumentAny, NautilusInstrumentType},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
 };
 use nautilus_serialization::{
     arrow::{
-        EncodeToRecordBatch, KEY_TYPE_NAME, U64ColumnRef, catalog_identifier_from_metadata,
-        record_batch_with_identifier_column, schema_with_identifier_column,
+        EncodeToRecordBatch, KEY_IDENTIFIER, KEY_TYPE_NAME, U64ColumnRef,
+        catalog_identifier_from_metadata, price_raw_to_decimal, quantity_raw_to_decimal,
+        record_batch_with_identifier_column, record_batch_with_identifier_values,
+        schema_with_identifier_column,
     },
     ensure_custom_data_registered,
 };
@@ -151,10 +155,34 @@ struct StagedArrowMetadataRow {
 }
 
 /// An open file and the catalog type it stages; each instrument class stages its own file.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// Every buffered row looks its file up in several maps, so the hash of the path is computed
+/// once at construction instead of walking the path's components on every lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileWriterPath {
     path: PathBuf,
     data_type: CatalogDataType,
+    hash: u64,
+}
+
+impl FileWriterPath {
+    fn new(path: PathBuf, data_type: CatalogDataType) -> Self {
+        let mut hasher = DefaultHasher::new();
+        path.hash(&mut hasher);
+        data_type.hash(&mut hasher);
+        let hash = hasher.finish();
+        Self {
+            path,
+            data_type,
+            hash,
+        }
+    }
+}
+
+impl Hash for FileWriterPath {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
 }
 
 /// Minimal `Send` time source for streaming writers.
@@ -199,14 +227,40 @@ impl WriterClock {
     }
 }
 
-fn record_batch_with_delta_staged_metadata(
+fn record_batch_with_delta_staged_metadata<R: std::borrow::Borrow<StagedArrowMetadataRow>>(
     batch: &RecordBatch,
-    metadata_rows: &[StagedArrowMetadataRow],
+    metadata_rows: &[R],
 ) -> anyhow::Result<RecordBatch> {
     anyhow::ensure!(
         batch.num_rows() == metadata_rows.len(),
         "Delta Feather staging metadata row count {} does not match batch row count {}",
         metadata_rows.len(),
+        batch.num_rows()
+    );
+    record_batch_with_staged_metadata_columns(
+        batch,
+        staged_metadata_array(
+            metadata_rows
+                .iter()
+                .map(|row| row.borrow().metadata_id.as_str()),
+        ),
+        staged_metadata_array(
+            metadata_rows
+                .iter()
+                .map(|row| row.borrow().metadata_json.as_str()),
+        ),
+    )
+}
+
+fn record_batch_with_staged_metadata_columns(
+    batch: &RecordBatch,
+    metadata_ids: ArrayRef,
+    metadata_json: ArrayRef,
+) -> anyhow::Result<RecordBatch> {
+    anyhow::ensure!(
+        metadata_ids.len() == batch.num_rows() && metadata_json.len() == batch.num_rows(),
+        "Delta Feather staging metadata row count {} does not match batch row count {}",
+        metadata_ids.len(),
         batch.num_rows()
     );
     anyhow::ensure!(
@@ -249,17 +303,35 @@ fn record_batch_with_delta_staged_metadata(
     )));
 
     let mut columns = batch.columns().to_vec();
-    columns.push(staged_metadata_array(
-        metadata_rows.iter().map(|row| row.metadata_id.as_str()),
-    ));
-    columns.push(staged_metadata_array(
-        metadata_rows.iter().map(|row| row.metadata_json.as_str()),
-    ));
+    columns.push(metadata_ids);
+    columns.push(metadata_json);
 
     Ok(RecordBatch::try_new(
         Arc::new(Schema::new(fields)),
         columns,
     )?)
+}
+
+/// Staged metadata id and JSON dictionary columns for buffered rows. Rows share a few cached
+/// values, so the dictionary is keyed by value identity instead of hashing every row's JSON.
+fn staged_metadata_arrays(infos: &[Arc<RowInfo>]) -> anyhow::Result<(ArrayRef, ArrayRef)> {
+    let mut index: AHashMap<*const StagedArrowMetadataRow, i32> = AHashMap::new();
+    let mut values: Vec<&StagedArrowMetadataRow> = Vec::new();
+    let mut keys = Vec::with_capacity(infos.len());
+    for info in infos {
+        let row = &*info.staged;
+        let key = *index.entry(std::ptr::from_ref(row)).or_insert_with(|| {
+            values.push(row);
+            i32::try_from(values.len() - 1).unwrap_or(i32::MAX)
+        });
+        keys.push(key);
+    }
+    let keys = Int32Array::from(keys);
+    let ids = StringArray::from_iter_values(values.iter().map(|row| row.metadata_id.as_str()));
+    let json = StringArray::from_iter_values(values.iter().map(|row| row.metadata_json.as_str()));
+    let ids = DictionaryArray::<Int32Type>::try_new(keys.clone(), Arc::new(ids))?;
+    let json = DictionaryArray::<Int32Type>::try_new(keys, Arc::new(json))?;
+    Ok((Arc::new(ids), Arc::new(json)))
 }
 
 fn arrow_metadata_row<'a>(
@@ -310,6 +382,16 @@ pub(crate) fn canonical_metadata_json<'a>(
 
 pub(crate) fn staged_metadata_id(metadata_json: &str) -> String {
     format!("blake3:{}", blake3::hash(metadata_json.as_bytes()).to_hex())
+}
+
+/// Order-independent hash of schema metadata, the key of the staged metadata row cache.
+fn metadata_fingerprint(metadata: &HashMap<String, String>) -> u64 {
+    metadata.iter().fold(0u64, |acc, (key, value)| {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        value.hash(&mut hasher);
+        acc.wrapping_add(hasher.finish())
+    })
 }
 
 /// File extension of a sealed Feather stream file.
@@ -799,6 +881,178 @@ impl<W: Write> Write for CountingWriter<W> {
     }
 }
 
+/// Rows written one at a time or per book message and not yet encoded, for one open file.
+///
+/// Encoding a small `RecordBatch` per value (schema, identifier and metadata columns, then a
+/// concat at flush) dominated the live writer's cost. Pending rows are encoded together when their
+/// file is flushed, rotated, sealed or written through another path, so the file receives the same
+/// rows in the same order.
+trait PendingRows: Send {
+    /// Encodes and clears the pending rows. Rows that fail to encode are dropped and the first
+    /// error is returned beside the batch of the others, so one bad row cannot lose the rest.
+    fn take_batch(&mut self) -> anyhow::Result<(Option<RecordBatch>, Option<String>)>;
+    fn len(&self) -> usize;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+struct TypedPendingRows<T> {
+    metadata: HashMap<String, String>,
+    rows: Vec<T>,
+    infos: Vec<Arc<RowInfo>>,
+}
+
+impl<T: EncodeToRecordBatch + Send + 'static> PendingRows for TypedPendingRows<T> {
+    fn take_batch(&mut self) -> anyhow::Result<(Option<RecordBatch>, Option<String>)> {
+        if self.rows.is_empty() {
+            return Ok((None, None));
+        }
+        // Column values do not depend on the metadata (it only sets the schema metadata, which the
+        // file schema replaces), so rows of different instruments encode together.
+        let mut error = None;
+        let mut batch = match T::encode_batch(&self.metadata, &self.rows) {
+            Ok(batch) => batch,
+            Err(e) => {
+                // Rows are validated when written, so this is unexpected: keep the rows that
+                // encode on their own.
+                error = Some(e.to_string());
+                let keep = self
+                    .rows
+                    .iter()
+                    .map(|row| T::encode_batch(&self.metadata, std::slice::from_ref(row)).is_ok())
+                    .collect::<Vec<_>>();
+                let mut flags = keep.iter();
+                self.rows.retain(|_| flags.next().copied().unwrap_or(false));
+                let mut flags = keep.iter();
+                self.infos.retain(|_| flags.next().copied().unwrap_or(false));
+                if self.rows.is_empty() {
+                    return Ok((None, error));
+                }
+                T::encode_batch(&self.metadata, &self.rows)?
+            }
+        };
+        if batch.schema().index_of(KEY_IDENTIFIER).is_err() {
+            let identifiers = self.infos.iter().map(|info| info.identifier.clone()).collect();
+            batch = record_batch_with_identifier_values(batch, identifiers)?;
+        }
+        let (ids, json) = staged_metadata_arrays(&self.infos)?;
+        let batch = record_batch_with_staged_metadata_columns(&batch, ids, json)?;
+        self.rows.clear();
+        self.infos.clear();
+        Ok((Some(batch), error))
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Everything the writer derives from a row's metadata, cached per data type, instrument and
+/// precisions (the only inputs of the metadata of quotes, trades and book deltas).
+struct RowInfo {
+    metadata: HashMap<String, String>,
+    identifier: Option<String>,
+    write: bool,
+    staged: Arc<StagedArrowMetadataRow>,
+}
+
+/// Data types whose rows the writer buffers: their metadata is (instrument, price precision,
+/// size precision) and their encoded columns do not depend on it.
+trait BufferedRow: EncodeToRecordBatch + CatalogFamily + Copy + Send + 'static {
+    fn row_key(&self) -> (InstrumentId, u8, u8);
+
+    fn ts_init(&self) -> u64;
+
+    /// The value checks the type's encoder applies, so a row it would reject fails when written,
+    /// as an unbuffered write does, instead of failing the buffered rows at flush.
+    fn validate(&self) -> Result<(), ArrowError>;
+}
+
+impl BufferedRow for QuoteTick {
+    fn row_key(&self) -> (InstrumentId, u8, u8) {
+        (
+            self.instrument_id,
+            self.bid_price.precision,
+            self.bid_size.precision,
+        )
+    }
+
+    fn ts_init(&self) -> u64 {
+        self.ts_init.as_u64()
+    }
+
+    fn validate(&self) -> Result<(), ArrowError> {
+        required_price(self.bid_price.raw(), "bid_price")?;
+        required_price(self.ask_price.raw(), "ask_price")?;
+        required_quantity(self.bid_size.raw(), "bid_size")?;
+        required_quantity(self.ask_size.raw(), "ask_size")
+    }
+}
+
+impl BufferedRow for TradeTick {
+    fn row_key(&self) -> (InstrumentId, u8, u8) {
+        (self.instrument_id, self.price.precision, self.size.precision)
+    }
+
+    fn ts_init(&self) -> u64 {
+        self.ts_init.as_u64()
+    }
+
+    fn validate(&self) -> Result<(), ArrowError> {
+        required_price(self.price.raw(), "price")?;
+        required_quantity(self.size.raw(), "size")
+    }
+}
+
+impl BufferedRow for OrderBookDelta {
+    fn row_key(&self) -> (InstrumentId, u8, u8) {
+        (
+            self.instrument_id,
+            self.order.price.precision,
+            self.order.size.precision,
+        )
+    }
+
+    fn ts_init(&self) -> u64 {
+        self.ts_init.as_u64()
+    }
+
+    fn validate(&self) -> Result<(), ArrowError> {
+        price_raw_to_decimal(self.order.price.raw(), "price")?;
+        quantity_raw_to_decimal(self.order.size.raw(), "size")?;
+        Ok(())
+    }
+}
+
+/// Check of `required_price_decimal_array` for one value.
+fn required_price(
+    raw: nautilus_model::types::price::PriceRaw,
+    field: &'static str,
+) -> Result<(), ArrowError> {
+    match price_raw_to_decimal(raw, field)? {
+        Some(_) => Ok(()),
+        None => Err(ArrowError::InvalidArgumentError(format!(
+            "Price field '{field}' contains PRICE_UNDEF, which has no sentinel encoding for this type"
+        ))),
+    }
+}
+
+/// Check of `required_quantity_decimal_array` for one value.
+fn required_quantity(
+    raw: nautilus_model::types::quantity::QuantityRaw,
+    field: &'static str,
+) -> Result<(), ArrowError> {
+    match quantity_raw_to_decimal(raw, field)? {
+        Some(_) => Ok(()),
+        None => Err(ArrowError::InvalidArgumentError(format!(
+            "Quantity field '{field}' contains QUANTITY_UNDEF, which has no sentinel encoding for this type"
+        ))),
+    }
+}
+
 /// Configuration for file rotation.
 ///
 /// Time rotations are decided by the rows' `ts_init`, not the wall clock, and no rotation splits
@@ -869,6 +1123,15 @@ pub struct FeatherWriter {
     flush_interval_ms: u64,
     last_flush_ns: UnixNanos,
     pending_write_error: Option<String>,
+    /// Staged metadata rows by data type and schema metadata. A writer sees few distinct values
+    /// (one per instrument and precision); building one costs two JSON encodings and a blake3
+    /// hash, which dominated the per-row write cost.
+    metadata_rows:
+        AHashMap<(TypeId, u64), Vec<(HashMap<String, String>, Arc<StagedArrowMetadataRow>)>>,
+    /// Quotes, trades and book deltas not yet encoded, per file (see [`PendingRows`]).
+    pending: AHashMap<FileWriterPath, Box<dyn PendingRows>>,
+    /// Metadata-derived values of buffered rows (see [`RowInfo`]).
+    row_infos: AHashMap<(TypeId, (InstrumentId, u8, u8)), Arc<RowInfo>>,
 }
 
 impl FeatherWriter {
@@ -898,6 +1161,9 @@ impl FeatherWriter {
             flush_interval_ms,
             last_flush_ns,
             pending_write_error: None,
+            metadata_rows: AHashMap::new(),
+            pending: AHashMap::new(),
+            row_infos: AHashMap::new(),
         }
     }
 
@@ -927,6 +1193,16 @@ impl FeatherWriter {
     where
         T: EncodeToRecordBatch + CatalogFamily + 'static,
     {
+        if self.buffers_rows() {
+            let any: &dyn Any = &data;
+            if let Some(quote) = any.downcast_ref::<QuoteTick>() {
+                return self.write_buffered(std::slice::from_ref(quote));
+            }
+            if let Some(trade) = any.downcast_ref::<TradeTick>() {
+                return self.write_buffered(std::slice::from_ref(trade));
+            }
+        }
+
         let metadata = T::metadata(&data);
         let identifier = catalog_identifier_from_metadata(&metadata);
         let data_type = Self::staged_data_type::<T>(&metadata)?;
@@ -944,7 +1220,8 @@ impl FeatherWriter {
 
         // Encode the data into a RecordBatch using T's encoding logic.
         let batch = T::encode_batch(&metadata, &[data])?;
-        let metadata_row = arrow_metadata_row(&metadata, batch.schema().fields())?;
+        let metadata_row =
+            self.staged_metadata_row::<T>(&metadata, || batch.schema().fields().clone())?;
         let batch = record_batch_with_identifier_column(batch, identifier.as_deref())?;
         let batch =
             record_batch_with_delta_staged_metadata(&batch, std::slice::from_ref(&metadata_row))?;
@@ -972,6 +1249,14 @@ impl FeatherWriter {
     {
         if data.is_empty() || !self.should_write_family(&T::catalog_family()) {
             return Ok(());
+        }
+
+        if self.buffers_rows() && TypeId::of::<T>() == TypeId::of::<OrderBookDelta>() {
+            let any: Box<dyn Any> = Box::new(data);
+            return match any.downcast::<Vec<OrderBookDelta>>() {
+                Ok(deltas) => self.write_buffered::<OrderBookDelta>(deltas.as_slice()),
+                Err(_) => Err("book deltas failed to downcast".into()),
+            };
         }
 
         let mut groups: AHashMap<Option<String>, (CatalogDataType, Vec<T>)> = AHashMap::new();
@@ -1008,10 +1293,11 @@ impl FeatherWriter {
 
             let identifier = catalog_identifier_from_metadata(&metadata);
             let batch = T::encode_batch(&metadata, &group)?;
+            let fields = batch.schema().fields().clone();
             let metadata_rows = group
                 .iter()
                 .map(T::metadata)
-                .map(|metadata| arrow_metadata_row(&metadata, batch.schema().fields()))
+                .map(|metadata| self.staged_metadata_row::<T>(&metadata, || fields.clone()))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let batch = record_batch_with_identifier_column(batch, identifier.as_deref())?;
             let batch = record_batch_with_delta_staged_metadata(&batch, &metadata_rows)?;
@@ -1027,6 +1313,174 @@ impl FeatherWriter {
         }
 
         self.flush_if_due()
+    }
+
+    /// Whether quotes and trades written one at a time, and book deltas written per message, are
+    /// buffered and encoded together (their encoded columns ignore the metadata). Off for size
+    /// rotation, which needs the encoded size after every write, and while the writer holds the
+    /// newest rows for promotion seals (`with_hold_newest`).
+    fn buffers_rows(&self) -> bool {
+        !self.hold_newest && !matches!(self.rotation_config, RotationConfig::Size { .. })
+    }
+
+    /// Buffers `rows` (one quote or trade, or one book message) for their type's file with the
+    /// effects of an unbuffered write: the rows go to one file, chosen by their first `ts_init`
+    /// before they are staged (`rotated_for`, which writes the sealed file's buffered rows first),
+    /// the file's last `ts_init` advances, and the writer flushes when due.
+    fn write_buffered<T: BufferedRow>(
+        &mut self,
+        rows: &[T],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for row in rows {
+            row.validate()?;
+        }
+        let mut kept: Vec<(T, Arc<RowInfo>)> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let info = self.row_info(row)?;
+            if info.write {
+                kept.push((*row, info));
+            }
+        }
+        let Some(first_ts) = kept.iter().map(|(row, _)| row.ts_init()).min() else {
+            return Ok(());
+        };
+
+        let path = self.get_writer_path(T::catalog_family());
+        if !self.writers.contains_key(&path) {
+            // As unbuffered writes: the written rows of the message set the file schema.
+            let chunk = kept.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+            self.create_writer_with_metadata::<T>(path.clone(), T::chunk_metadata(chunk.as_slice()))?;
+        }
+
+        let path = self.rotated_for(path, first_ts)?;
+        let Some(_file) = self.writers.get(&path) else {
+            return Ok(());
+        };
+
+        for (row, info) in kept {
+            self.push_pending(&path, row, info)?;
+        }
+        if self
+            .pending
+            .get(&path)
+            .is_some_and(|rows| rows.len() >= DEFAULT_DATA_BATCH_CHUNK_SIZE)
+        {
+            self.write_pending(&path)?;
+        }
+        self.flush_if_due()
+    }
+
+    fn push_pending<T: BufferedRow>(
+        &mut self,
+        path: &FileWriterPath,
+        row: T,
+        info: Arc<RowInfo>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.pending.contains_key(path) {
+            let rows = TypedPendingRows::<T> {
+                metadata: info.metadata.clone(),
+                rows: Vec::new(),
+                infos: Vec::new(),
+            };
+            self.pending.insert(path.clone(), Box::new(rows));
+        }
+        let Some(rows) = self
+            .pending
+            .get_mut(path)
+            .and_then(|rows| rows.as_any_mut().downcast_mut::<TypedPendingRows<T>>())
+        else {
+            return Err(format!("{} has pending rows of another type", path.path.display()).into());
+        };
+        rows.rows.push(row);
+        rows.infos.push(info);
+        Ok(())
+    }
+
+    fn row_info<T: BufferedRow>(
+        &mut self,
+        row: &T,
+    ) -> Result<Arc<RowInfo>, Box<dyn std::error::Error>> {
+        let key = (TypeId::of::<T>(), row.row_key());
+        if let Some(info) = self.row_infos.get(&key) {
+            return Ok(Arc::clone(info));
+        }
+        let metadata = T::metadata(row);
+        // Metadata checks of the encoder (e.g. precisions) run once per key.
+        T::encode_batch(&metadata, std::slice::from_ref(row))?;
+        let identifier = catalog_identifier_from_metadata(&metadata);
+        let data_type = Self::staged_data_type::<T>(&metadata)?;
+        let write = self.should_write_record(&data_type, identifier.as_deref());
+        let staged = self.staged_metadata_row::<T>(&metadata, || {
+            T::get_schema(Some(metadata.clone())).fields().clone()
+        })?;
+        let info = Arc::new(RowInfo {
+            metadata,
+            identifier,
+            write,
+            staged,
+        });
+        self.row_infos.insert(key, Arc::clone(&info));
+        Ok(info)
+    }
+
+    /// Encodes the pending rows of `path` and appends them to its open file.
+    fn write_pending(&mut self, path: &FileWriterPath) -> Result<(), Box<dyn std::error::Error>> {
+        let batch = match self.pending.get_mut(path).map(|rows| rows.take_batch()) {
+            Some(Ok((batch, error))) => {
+                if let Some(error) = error {
+                    log::error!("Dropped Feather rows that failed to encode: {error}");
+                    self.record_write_error(error);
+                }
+                match batch {
+                    Some(batch) => batch,
+                    None => return Ok(()),
+                }
+            }
+            None => return Ok(()),
+            Some(Err(e)) => {
+                self.abandon_file(path);
+                return Err(e.into());
+            }
+        };
+        let Some(file) = self.writers.get_mut(path) else {
+            return Ok(());
+        };
+        if let Err(e) = file.write_record_batches(std::slice::from_ref(&batch)) {
+            self.abandon_file(path);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    fn write_all_pending(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let paths = self
+            .pending
+            .iter()
+            .filter(|(_, rows)| rows.len() > 0)
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        for path in paths {
+            self.write_pending(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the staged metadata row for `metadata`, built once per data type and value.
+    fn staged_metadata_row<T: 'static>(
+        &mut self,
+        metadata: &HashMap<String, String>,
+        fields: impl FnOnce() -> arrow::datatypes::Fields,
+    ) -> anyhow::Result<Arc<StagedArrowMetadataRow>> {
+        let rows = self
+            .metadata_rows
+            .entry((TypeId::of::<T>(), metadata_fingerprint(metadata)))
+            .or_default();
+        if let Some((_, row)) = rows.iter().find(|(known, _)| known == metadata) {
+            return Ok(Arc::clone(row));
+        }
+        let row = Arc::new(arrow_metadata_row(metadata, &fields())?);
+        rows.push((metadata.clone(), Arc::clone(&row)));
+        Ok(row)
     }
 
     // Instrument classes have different fields, so each class stages its own file
@@ -1057,6 +1511,12 @@ impl FeatherWriter {
             return Ok(());
         }
 
+        // Rows buffered for this file were written before these batches.
+        self.write_pending(&path)?;
+        if !self.writers.contains_key(&path) {
+            return Ok(());
+        }
+
         let (first_ts, _) = record_batch_ts_init_range(batches)?;
         let mut path = self.rotated_for(path, first_ts)?;
 
@@ -1069,7 +1529,6 @@ impl FeatherWriter {
             self.hold_newest(&path)?;
             path = self.get_writer_path(path.data_type);
         }
-
         let Some(file) = self.writers.get_mut(&path) else {
             return Ok(());
         };
@@ -1221,6 +1680,8 @@ impl FeatherWriter {
     // Seals the open file at `path`; the next write for its key opens a new file. A failed seal
     // leaves the stream unfinished, so the file is recovered to its complete batches instead.
     fn seal_file(&mut self, path: &FileWriterPath) -> Result<(), Box<dyn std::error::Error>> {
+        self.write_pending(path)?;
+        self.pending.remove(path);
         self.next_rotation_times.remove(path);
 
         let Some(file) = self.writers.remove(path) else {
@@ -1241,6 +1702,7 @@ impl FeatherWriter {
     // A failed append can leave a partial IPC message, so the file is recovered to its complete
     // batches rather than sealed as written; the next write for its key opens a new file.
     fn abandon_file(&mut self, path: &FileWriterPath) {
+        self.pending.remove(path);
         self.next_rotation_times.remove(path);
 
         let Some(file) = self.writers.remove(path) else {
@@ -1401,6 +1863,7 @@ impl FeatherWriter {
     /// This is called automatically based on `flush_interval_ms` if configured, but can also
     /// be called manually by the client. Files stay open, so flushing never starts a new file.
     pub fn flush(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.write_all_pending()?;
         let paths = self.writers.keys().cloned().collect::<Vec<_>>();
 
         for path in paths {
@@ -1636,7 +2099,7 @@ impl FeatherWriter {
 
             self.path_sequences
                 .insert(data_type.clone(), (timestamp, sequence + 1));
-            return FileWriterPath { path, data_type };
+            return FileWriterPath::new(path, data_type);
         }
 
         unreachable!("unbounded writer path sequence exhausted")
@@ -3335,10 +3798,10 @@ mod tests {
 
         let owner = writer.get_writer_path(NautilusDataType::QuoteTick.into());
 
-        let next = FileWriterPath {
-            path: directory.path().join("missing").join("quotes_0.feather"),
-            data_type: owner.data_type.clone(),
-        };
+        let next = FileWriterPath::new(
+            directory.path().join("missing").join("quotes_0.feather"),
+            owner.data_type.clone(),
+        );
 
         let copy = writer.writers[&owner]
             .copy_newest(&next.path, &writer.rotation_config)
