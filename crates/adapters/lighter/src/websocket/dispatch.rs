@@ -1336,12 +1336,17 @@ impl Drop for LostWindow {
             self.dispatch.publish_nonce_stream(SocketState::Connected);
             return;
         }
-        self.dispatch.raise_nonce_alarm();
+        // Latch the alarm, close the window if still open, then release the gate, and only then
+        // publish: a consumer woken by the alarm sees the claim fully ended.
+        let newly_raised = !self.dispatch.nonce_alarm.raised.swap(true, Ordering::AcqRel);
         if !self.finished {
             let _queue = self.dispatch.pending_sendtx.lock();
             self.dispatch.lost_window.store(false, Ordering::Release);
         }
-        // The gate (a field) is released after this.
+        self.gate = None;
+        if newly_raised {
+            self.dispatch.publish_nonce_stream(SocketState::Disconnected);
+        }
     }
 }
 
