@@ -16,6 +16,7 @@
 //! Live data client for the Lighter adapter.
 
 use std::{
+    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -33,16 +34,16 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            BarsResponse, BookResponse, DataResponse, FundingRatesResponse, InstrumentResponse,
-            InstrumentsResponse, RequestBars, RequestBookDepth, RequestBookSnapshot,
-            RequestFundingRates, RequestInstrument, RequestInstruments, RequestQuotes,
-            RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
-            SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
-            SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
-            TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
-            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrument,
-            UnsubscribeInstrumentStatus, UnsubscribeMarkPrices, UnsubscribeQuotes,
-            UnsubscribeTrades,
+            BarsResponse, BookResponse, CustomDataResponse, DataResponse, FundingRatesResponse,
+            InstrumentResponse, InstrumentsResponse, RequestBars, RequestBookDepth,
+            RequestBookSnapshot, RequestCustomData, RequestFundingRates, RequestInstrument,
+            RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas,
+            SubscribeBookDepth, SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices,
+            SubscribeInstrument, SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes,
+            SubscribeTrades, TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas,
+            UnsubscribeBookDepth, UnsubscribeCustomData, UnsubscribeFundingRates,
+            UnsubscribeIndexPrices, UnsubscribeInstrument, UnsubscribeInstrumentStatus,
+            UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
@@ -56,7 +57,7 @@ use nautilus_live::{
     task::{TaskGroup, TaskGroupGuard, TaskJoinOutcome, TaskSlot, finish_task},
 };
 use nautilus_model::{
-    data::{Data, InstrumentStatus, TradeTick},
+    data::{CustomData, Data, DataType, InstrumentStatus, TradeTick},
     enums::{BookType, MarketStatusAction},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -71,6 +72,7 @@ use crate::{
         symbol::MarketRegistry,
     },
     config::{LighterDataClientConfig, validate_proxy_url},
+    data_types::{LIGHTER_PUBLIC_TRADE, register_lighter_custom_data},
     http::{
         client::{LighterHttpClient, LighterRawHttpClient},
         parse::parse_l2_order_book_snapshot,
@@ -85,6 +87,7 @@ use crate::{
 
 mod limits;
 mod market_stats;
+mod trades;
 
 use self::{
     limits::{clamp_book_snapshot_limit, clamp_recent_trades_limit},
@@ -93,6 +96,7 @@ use self::{
         subscribe_channel as subscribe_market_stats_channel,
         unsubscribe_channel as unsubscribe_market_stats_channel,
     },
+    trades::{TradeChannelUse, TradeChannelUses, emit_ws_message as emit_trade_ws_message},
 };
 
 #[derive(Debug)]
@@ -119,6 +123,9 @@ pub struct LighterDataClient {
     market_stats_subscriptions: Arc<DashMap<InstrumentId, MarketStatsSubscription>>,
     market_stats_subscription_generations: Arc<DashMap<InstrumentId, u64>>,
     next_market_stats_subscription_generation: AtomicU64,
+    trade_subscriptions: Arc<DashMap<InstrumentId, TradeChannelUses>>,
+    trade_subscription_generations: Arc<DashMap<InstrumentId, u64>>,
+    next_trade_subscription_generation: AtomicU64,
 }
 
 impl LighterDataClient {
@@ -183,6 +190,9 @@ impl LighterDataClient {
             market_stats_subscriptions: Arc::new(DashMap::new()),
             market_stats_subscription_generations: Arc::new(DashMap::new()),
             next_market_stats_subscription_generation: AtomicU64::new(1),
+            trade_subscriptions: Arc::new(DashMap::new()),
+            trade_subscription_generations: Arc::new(DashMap::new()),
+            next_trade_subscription_generation: AtomicU64::new(1),
         })
     }
 
@@ -422,6 +432,7 @@ impl LighterDataClient {
         let cancellation_token = self.cancellation_token.clone();
         let data_sender = self.data_sender.clone();
         let market_stats_subscriptions = Arc::clone(&self.market_stats_subscriptions);
+        let trade_subscriptions = Arc::clone(&self.trade_subscriptions);
 
         let future = async move {
             log::debug!("Lighter WebSocket consumption loop started");
@@ -436,14 +447,14 @@ impl LighterDataClient {
                     }
                     msg_opt = ws_client.next_event() => {
                         match msg_opt {
-                            Some(NautilusWsMessage::Trades(trades)) => {
-                                for trade in trades {
-                                    if let Err(e) = data_sender
-                                        .send(DataEvent::Data(Data::Trade(trade)))
-                                    {
-                                        log::error!("Failed to send trade tick: {e}");
-                                    }
-                                }
+                            Some(message @ (NautilusWsMessage::Trades(_)
+                                | NautilusWsMessage::PublicTrades(_))) =>
+                            {
+                                emit_trade_ws_message(
+                                    &data_sender,
+                                    &trade_subscriptions,
+                                    message,
+                                );
                             }
                             Some(NautilusWsMessage::Quote(quote)) => {
                                 if let Err(e) = data_sender
@@ -672,6 +683,17 @@ impl LighterDataClient {
         self.market_stats_subscription_generations.clear();
     }
 
+    fn clear_trade_subscriptions(&self) {
+        for entry in self.trade_subscriptions.iter() {
+            if entry.value().public_trades {
+                self.ws_client.set_public_trades(*entry.key(), false);
+            }
+        }
+
+        self.trade_subscriptions.clear();
+        self.trade_subscription_generations.clear();
+    }
+
     fn clear_instrument_status_subscriptions(&self) {
         self.instrument_status_subscriptions.clear();
     }
@@ -779,6 +801,95 @@ impl LighterDataClient {
         }
     }
 
+    // Ticks and public trades share the venue `trade` channel: the first use subscribes it and
+    // the last use unsubscribes it. Each output is emitted only while its use is active.
+    fn activate_trade_subscription(&self, instrument_id: InstrumentId, kind: TradeChannelUse) {
+        let generation_entry = self
+            .trade_subscription_generations
+            .entry(instrument_id)
+            .or_insert_with(|| {
+                self.next_trade_subscription_generation
+                    .fetch_add(1, Ordering::Relaxed)
+            });
+
+        let generation = *generation_entry;
+
+        let subscribe_channel = match self.trade_subscriptions.entry(instrument_id) {
+            Entry::Occupied(mut entry) => {
+                let uses = entry.get_mut();
+                let should_subscribe = uses.is_empty();
+                uses.insert(kind);
+                should_subscribe
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(kind.into());
+                true
+            }
+        };
+
+        if kind == TradeChannelUse::PublicTrades {
+            self.ws_client.set_public_trades(instrument_id, true);
+        }
+
+        drop(generation_entry);
+
+        if subscribe_channel {
+            let ws = self.ws_client.clone();
+            let subscriptions = Arc::clone(&self.trade_subscriptions);
+            let generations = Arc::clone(&self.trade_subscription_generations);
+            self.spawn_task(async move {
+                if let Err(e) = ws.subscribe_trades(instrument_id).await {
+                    log::error!("Failed to subscribe to Lighter trades: {e:?}");
+
+                    // The channel never became active, so clear every use piggybacked on this
+                    // generation. A newer replacement is left intact.
+                    rollback_trade_subscription(
+                        &ws,
+                        &subscriptions,
+                        &generations,
+                        instrument_id,
+                        generation,
+                    );
+                }
+            });
+        }
+    }
+
+    fn deactivate_trade_subscription(&self, instrument_id: InstrumentId, kind: TradeChannelUse) {
+        // Hold the shard lock across removal so a concurrent activate cannot re-add an erased use
+        let generation = self.trade_subscription_generations.entry(instrument_id);
+
+        if kind == TradeChannelUse::PublicTrades {
+            self.ws_client.set_public_trades(instrument_id, false);
+        }
+
+        let unsubscribe_channel = match self.trade_subscriptions.entry(instrument_id) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().remove(kind);
+                if entry.get().is_empty() {
+                    if let Entry::Occupied(generation) = generation {
+                        generation.remove();
+                    }
+
+                    entry.remove();
+                    true
+                } else {
+                    false
+                }
+            }
+            Entry::Vacant(_) => false,
+        };
+
+        if unsubscribe_channel {
+            let ws = self.ws_client.clone();
+            self.spawn_task(async move {
+                if let Err(e) = ws.unsubscribe_trades(instrument_id).await {
+                    log::error!("Failed to unsubscribe from Lighter trades: {e:?}");
+                }
+            });
+        }
+    }
+
     fn perp_market_stats_channel(
         &self,
         instrument_id: InstrumentId,
@@ -873,6 +984,43 @@ fn rollback_market_stats_subscription(
     generation.remove();
 }
 
+fn rollback_trade_subscription(
+    ws: &LighterWebSocketClient,
+    subscriptions: &DashMap<InstrumentId, TradeChannelUses>,
+    generations: &DashMap<InstrumentId, u64>,
+    instrument_id: InstrumentId,
+    failed_generation: u64,
+) {
+    let Entry::Occupied(generation) = generations.entry(instrument_id) else {
+        return;
+    };
+
+    if *generation.get() != failed_generation {
+        return;
+    }
+
+    subscriptions.remove(&instrument_id);
+    ws.set_public_trades(instrument_id, false);
+    generation.remove();
+}
+
+fn custom_instrument_id(data_type: &DataType) -> anyhow::Result<Option<InstrumentId>> {
+    let Some(raw_instrument_id) = data_type
+        .metadata()
+        .and_then(|m| m.get("instrument_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let instrument_id = InstrumentId::from_str(raw_instrument_id)
+        .with_context(|| format!("invalid instrument_id metadata `{raw_instrument_id}`"))?;
+
+    Ok(Some(instrument_id))
+}
+
 fn emit_lighter_instrument_status_if_subscribed(
     sender: &EventSender<DataEvent>,
     subscriptions: &DashSet<InstrumentId>,
@@ -960,6 +1108,7 @@ impl DataClient for LighterDataClient {
         self.is_connected.store(false, Ordering::Release);
         self.clear_instrument_status_subscriptions();
         self.clear_market_stats_subscriptions();
+        self.clear_trade_subscriptions();
         Ok(())
     }
 
@@ -970,6 +1119,7 @@ impl DataClient for LighterDataClient {
         self.is_connected.store(false, Ordering::Release);
         self.clear_instrument_status_subscriptions();
         self.clear_market_stats_subscriptions();
+        self.clear_trade_subscriptions();
         Ok(())
     }
 
@@ -1015,6 +1165,8 @@ impl DataClient for LighterDataClient {
         let setup_guard = TaskGroupGuard::new(&[&self.tasks], move || {
             ws_client.begin_shutdown();
         });
+
+        register_lighter_custom_data();
 
         {
             let _refresh_guard = self.instrument_refresh_lock.lock().await;
@@ -1069,6 +1221,7 @@ impl DataClient for LighterDataClient {
         self.ws_client.begin_shutdown();
         self.clear_instrument_status_subscriptions();
         self.clear_market_stats_subscriptions();
+        self.clear_trade_subscriptions();
 
         if let Err(e) = self.shutdown_tasks().await {
             self.shutdown_errors.push(e.to_string());
@@ -1094,6 +1247,36 @@ impl DataClient for LighterDataClient {
         log::info!("Disconnected: client_id={}", self.client_id);
 
         self.take_shutdown_result("Failed to disconnect Lighter data client")
+    }
+
+    fn subscribe(&mut self, cmd: SubscribeCustomData) -> anyhow::Result<()> {
+        let data_type = cmd.data_type.type_name();
+
+        if data_type == LIGHTER_PUBLIC_TRADE {
+            let instrument_id = custom_instrument_id(&cmd.data_type)?
+                .context("LighterPublicTrade subscriptions require metadata['instrument_id']")?;
+            self.activate_trade_subscription(instrument_id, TradeChannelUse::PublicTrades);
+
+            return Ok(());
+        }
+
+        log::warn!("Unsupported custom data subscription: {data_type}");
+        Ok(())
+    }
+
+    fn unsubscribe(&mut self, cmd: &UnsubscribeCustomData) -> anyhow::Result<()> {
+        let data_type = cmd.data_type.type_name();
+
+        if data_type == LIGHTER_PUBLIC_TRADE {
+            let instrument_id = custom_instrument_id(&cmd.data_type)?
+                .context("LighterPublicTrade unsubscriptions require metadata['instrument_id']")?;
+            self.deactivate_trade_subscription(instrument_id, TradeChannelUse::PublicTrades);
+
+            return Ok(());
+        }
+
+        log::warn!("Unsupported custom data unsubscription: {data_type}");
+        Ok(())
     }
 
     fn subscribe_instrument(&mut self, cmd: SubscribeInstrument) -> anyhow::Result<()> {
@@ -1237,12 +1420,7 @@ impl DataClient for LighterDataClient {
 
     fn subscribe_trades(&mut self, subscription: SubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&subscription.instrument_ids, |instrument_id| {
-            let ws = self.ws_client.clone();
-            self.spawn_task(async move {
-                if let Err(e) = ws.subscribe_trades(instrument_id).await {
-                    log::error!("Failed to subscribe to Lighter trades: {e:?}");
-                }
-            });
+            self.activate_trade_subscription(instrument_id, TradeChannelUse::Ticks);
 
             Ok(())
         })
@@ -1371,13 +1549,7 @@ impl DataClient for LighterDataClient {
     fn unsubscribe_trades(&mut self, unsubscription: &UnsubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&unsubscription.instrument_ids, |instrument_id| {
             log::debug!("Unsubscribing from trades: {instrument_id}");
-
-            let ws = self.ws_client.clone();
-            self.spawn_task(async move {
-                if let Err(e) = ws.unsubscribe_trades(instrument_id).await {
-                    log::error!("Failed to unsubscribe from Lighter trades: {e:?}");
-                }
-            });
+            self.deactivate_trade_subscription(instrument_id, TradeChannelUse::Ticks);
 
             Ok(())
         })
@@ -1761,6 +1933,79 @@ impl DataClient for LighterDataClient {
         Ok(())
     }
 
+    fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
+        if request.data_type.type_name() != LIGHTER_PUBLIC_TRADE {
+            log::warn!(
+                "Unsupported custom data request: {}",
+                request.data_type.type_name()
+            );
+            return Ok(());
+        }
+
+        let instrument_id = custom_instrument_id(&request.data_type)?
+            .context("LighterPublicTrade requests require metadata['instrument_id']")?;
+
+        log::debug!("Requesting Lighter public trades for {instrument_id}");
+
+        let instrument = self
+            .instruments
+            .get_cloned(&instrument_id)
+            .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
+
+        let data_type = DataType::new(
+            request.data_type.type_name(),
+            request.data_type.metadata().cloned(),
+            Some(instrument_id.to_string()),
+        );
+        let http = self.http_client.clone();
+        let sender = self.data_sender.clone();
+        let request_id = request.request_id;
+        let client_id = request.client_id;
+        let limit = clamp_recent_trades_limit(request.limit);
+        let start_nanos = datetime_to_unix_nanos(request.start);
+        let end_nanos = datetime_to_unix_nanos(request.end);
+        let params = request.params;
+        let clock = self.clock;
+        let venue = self.venue();
+
+        self.spawn_task(async move {
+            match http.request_recent_public_trades(&instrument, limit).await {
+                Ok(mut trades) => {
+                    trades.retain(|trade| {
+                        trade_tick_in_range(trade.ts_event, start_nanos, end_nanos)
+                    });
+                    trades.sort_by_key(|trade| trade.ts_event);
+
+                    let data: Vec<CustomData> = trades
+                        .into_iter()
+                        .map(|trade| CustomData::new(Arc::new(trade), data_type.clone()))
+                        .collect();
+
+                    let response = DataResponse::Data(CustomDataResponse::new(
+                        request_id,
+                        client_id,
+                        Some(venue),
+                        data_type,
+                        data,
+                        start_nanos,
+                        end_nanos,
+                        clock.get_time_ns(),
+                        params,
+                    ));
+
+                    if let Err(e) = sender.send(DataEvent::Response(response)) {
+                        log::error!("Failed to send public trades response: {e}");
+                    }
+                }
+                Err(e) => {
+                    log::error!("Lighter public trades request failed for {instrument_id}: {e}");
+                }
+            }
+        });
+
+        Ok(())
+    }
+
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
@@ -1964,8 +2209,9 @@ mod tests {
     use crate::{
         common::{
             consts::LIGHTER_VENUE,
-            enums::{LighterFundingResolution, LighterProductType},
+            enums::{LighterFundingResolution, LighterProductType, LighterTradeType},
         },
+        data_types::{LighterPublicTrade, lighter_public_trade_data_type},
         http::query::{LighterFundingsQuery, LighterRecentTradesQuery},
     };
 
@@ -2437,6 +2683,205 @@ mod tests {
                 UnixNanos::from(13),
                 UnixNanos::from(1),
             )),
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    fn public_trade_subscription(instrument_id: InstrumentId) -> SubscribeCustomData {
+        let metadata = nautilus_core::Params::new(
+            [(
+                "instrument_id".to_string(),
+                serde_json::Value::String(instrument_id.to_string()),
+            )]
+            .into(),
+        );
+        SubscribeCustomData::new(
+            Some(ClientId::new("LIGHTER")),
+            None,
+            DataType::new(LIGHTER_PUBLIC_TRADE, Some(metadata), None),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_trade_subscriptions_share_channel_until_last_unsub() {
+        let mut client = create_data_client_for_test();
+        // Prevent the unconnected test client from asynchronously rolling back local uses
+        client.cancellation_token.cancel();
+        let instrument_id = cache_test_instrument(&client, 0, "ETH", LighterProductType::Perp);
+        let subscribe_public = public_trade_subscription(instrument_id);
+        let unsubscribe_public = UnsubscribeCustomData::new(
+            Some(ClientId::new("LIGHTER")),
+            None,
+            subscribe_public.data_type.clone(),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        DataClient::subscribe_trades(
+            &mut client,
+            SubscribeTrades::new(
+                instrument_id,
+                Some(ClientId::new("LIGHTER")),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+        )
+        .unwrap();
+        DataClient::subscribe(&mut client, subscribe_public).unwrap();
+
+        assert_eq!(
+            *client.trade_subscriptions.get(&instrument_id).unwrap(),
+            TradeChannelUses {
+                ticks: true,
+                public_trades: true,
+            },
+        );
+        let generation = *client
+            .trade_subscription_generations
+            .get(&instrument_id)
+            .unwrap();
+
+        DataClient::unsubscribe_trades(
+            &mut client,
+            &UnsubscribeTrades::new(
+                instrument_id,
+                Some(ClientId::new("LIGHTER")),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            *client.trade_subscriptions.get(&instrument_id).unwrap(),
+            TradeChannelUses {
+                public_trades: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            *client
+                .trade_subscription_generations
+                .get(&instrument_id)
+                .unwrap(),
+            generation,
+        );
+
+        DataClient::unsubscribe(&mut client, &unsubscribe_public).unwrap();
+
+        assert!(!client.trade_subscriptions.contains_key(&instrument_id));
+        assert!(
+            !client
+                .trade_subscription_generations
+                .contains_key(&instrument_id)
+        );
+    }
+
+    #[rstest]
+    fn test_trade_ws_forwarding_requires_matching_use() {
+        let subscriptions = DashMap::new();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let sender: EventSender<DataEvent> = sender.into();
+        let instrument_id = InstrumentId::new(Symbol::new("ETH-PERP"), *LIGHTER_VENUE);
+        let tick = TradeTick::new(
+            instrument_id,
+            Price::from("2181.83"),
+            Quantity::from("0.1336"),
+            AggressorSide::Sell,
+            TradeId::new("16164557907"),
+            UnixNanos::from(1_773_854_156_654_000_000),
+            UnixNanos::from(1),
+        );
+        let public = LighterPublicTrade::new(
+            instrument_id,
+            Price::from("2181.83"),
+            Quantity::from("0.1336"),
+            AggressorSide::Sell,
+            "16164557907".to_string(),
+            LighterTradeType::Trade,
+            "019f2b9c".to_string(),
+            198_321_831,
+            UnixNanos::from(1_773_854_156_654_000_000),
+            false,
+            281_476_612_587_355,
+            562_948_334_068_259,
+            363_283,
+            23_004_521_241,
+            57_890,
+            317_068,
+            UnixNanos::from(1_773_854_156_686_065_000),
+            UnixNanos::from(1),
+        );
+
+        subscriptions.insert(
+            instrument_id,
+            TradeChannelUses {
+                public_trades: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(!emit_trade_ws_message(
+            &sender,
+            &subscriptions,
+            NautilusWsMessage::Trades(vec![tick]),
+        ));
+        assert!(receiver.try_recv().is_err());
+        assert!(emit_trade_ws_message(
+            &sender,
+            &subscriptions,
+            NautilusWsMessage::PublicTrades(vec![public.clone()]),
+        ));
+
+        match receiver.try_recv().unwrap() {
+            DataEvent::Data(Data::Custom(custom)) => {
+                assert_eq!(
+                    custom.data_type,
+                    lighter_public_trade_data_type(instrument_id)
+                );
+                let trade = custom
+                    .data
+                    .as_any()
+                    .downcast_ref::<LighterPublicTrade>()
+                    .expect("expected LighterPublicTrade");
+                assert_eq!(trade, &public);
+            }
+            event => panic!("expected public trade, was {event:?}"),
+        }
+
+        subscriptions.insert(
+            instrument_id,
+            TradeChannelUses {
+                ticks: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(emit_trade_ws_message(
+            &sender,
+            &subscriptions,
+            NautilusWsMessage::Trades(vec![tick]),
+        ));
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            DataEvent::Data(Data::Trade(trade)) if trade == tick
+        ));
+        assert!(!emit_trade_ws_message(
+            &sender,
+            &subscriptions,
+            NautilusWsMessage::PublicTrades(vec![public]),
         ));
         assert!(receiver.try_recv().is_err());
     }

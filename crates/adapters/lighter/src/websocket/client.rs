@@ -27,7 +27,7 @@ use std::{
 
 use ahash::AHashSet;
 use arc_swap::ArcSwap;
-use dashmap::{DashMap, mapref::entry::Entry};
+use dashmap::{DashMap, DashSet, mapref::entry::Entry};
 #[cfg(test)]
 use nautilus_common::live::get_runtime;
 use nautilus_core::string::secret::{SecretString, redact_option};
@@ -108,6 +108,7 @@ pub struct LighterWebSocketClient {
     subscription_args: Arc<DashMap<String, SubscriptionArgs>>,
     next_subscription_generation: Arc<AtomicU64>,
     instruments: Arc<DashMap<i64, InstrumentAny>>,
+    public_trade_instruments: Arc<DashSet<InstrumentId>>,
     cache_lock: Arc<Mutex<()>>,
     registry: Arc<MarketRegistry>,
     task_handle: TaskSlot<()>,
@@ -236,6 +237,7 @@ impl Clone for LighterWebSocketClient {
             subscription_args: Arc::clone(&self.subscription_args),
             next_subscription_generation: Arc::clone(&self.next_subscription_generation),
             instruments: Arc::clone(&self.instruments),
+            public_trade_instruments: Arc::clone(&self.public_trade_instruments),
             cache_lock: Arc::clone(&self.cache_lock),
             registry: Arc::clone(&self.registry),
             task_handle: TaskSlot::new(),
@@ -297,6 +299,7 @@ impl LighterWebSocketClient {
             subscription_args: Arc::new(DashMap::new()),
             next_subscription_generation: Arc::new(AtomicU64::new(1)),
             instruments: Arc::new(DashMap::new()),
+            public_trade_instruments: Arc::new(DashSet::new()),
             cache_lock: Arc::new(Mutex::new(())),
             registry,
             task_handle: TaskSlot::new(),
@@ -555,6 +558,7 @@ impl LighterWebSocketClient {
         let settlement_currency = self.registry.settlement_currency();
         let book_snapshot_timeout = self.book_snapshot_timeout;
         let instruments = Arc::clone(&self.instruments);
+        let public_trade_instruments = Arc::clone(&self.public_trade_instruments);
 
         if let Err(e) = self.task_handle.spawn(async move {
             let mut handler = FeedHandler::new_with_settlement_currency(
@@ -566,7 +570,8 @@ impl LighterWebSocketClient {
                 settlement_currency,
                 book_snapshot_timeout,
             )
-            .with_instruments(instruments);
+            .with_instruments(instruments)
+            .with_public_trade_instruments(public_trade_instruments);
 
             handler.set_command_sender(cmd_tx_for_reconnect.clone());
 
@@ -911,6 +916,20 @@ impl LighterWebSocketClient {
         let market_index = self.market_index_for(&instrument_id)?;
         self.send_unsubscribe(LighterWsChannel::Trade(market_index))
             .await
+    }
+
+    /// Sets whether trade updates for the instrument also produce [`LighterPublicTrade`] events.
+    ///
+    /// This only selects the handler output; it does not subscribe to or unsubscribe from the
+    /// `trade` channel. While disabled, the handler builds no public trades for the instrument.
+    ///
+    /// [`LighterPublicTrade`]: crate::data_types::LighterPublicTrade
+    pub fn set_public_trades(&self, instrument_id: InstrumentId, enabled: bool) {
+        if enabled {
+            self.public_trade_instruments.insert(instrument_id);
+        } else {
+            self.public_trade_instruments.remove(&instrument_id);
+        }
     }
 
     /// Subscribe to the `candle/{market_id}/{resolution}` stream for an

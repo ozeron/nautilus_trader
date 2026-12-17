@@ -56,27 +56,33 @@ use nautilus_common::{
     messages::{
         DataEvent, SystemEvent,
         data::{
-            DataResponse, RequestBars, RequestBookDepth, RequestBookSnapshot, RequestFundingRates,
-            RequestInstrument, RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars,
-            SubscribeBookDeltas, SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices,
-            SubscribeInstrument, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
-            UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeIndexPrices,
-            UnsubscribeInstrument, UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
+            DataResponse, RequestBars, RequestBookDepth, RequestBookSnapshot, RequestCustomData,
+            RequestFundingRates, RequestInstrument, RequestInstruments, RequestQuotes,
+            RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
+            SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
+            SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades, UnsubscribeBars,
+            UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeCustomData,
+            UnsubscribeIndexPrices, UnsubscribeInstrument, UnsubscribeMarkPrices,
+            UnsubscribeQuotes, UnsubscribeTrades,
         },
         system::{SocketState, SocketStateChange},
     },
     testing::wait_until_async,
 };
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_lighter::{
-    common::{consts::LIGHTER_VENUE, enums::LighterFundingResolution},
+    common::{
+        consts::LIGHTER_VENUE,
+        enums::{LighterFundingResolution, LighterTradeType},
+    },
     config::LighterDataClientConfig,
     data::LighterDataClient,
+    data_types::{LIGHTER_PUBLIC_TRADE, LighterPublicTrade, lighter_public_trade_data_type},
     http::{client::LIGHTER_FUNDINGS_MAX_LIMIT, query::LighterFundingsQuery},
 };
 use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
-    data::{BarSpecification, BarType, Data, OrderBookDeltas},
+    data::{BarSpecification, BarType, CustomData, Data, DataType, OrderBookDeltas, TradeTick},
     enums::{AggregationSource, BarAggregation, BookAction, BookType, PriceType, RecordFlag},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::Instrument,
@@ -1088,6 +1094,298 @@ async fn test_subscribe_trades_emits_trade() {
     client.disconnect().await.expect("disconnect");
 }
 
+fn public_trade_metadata(instrument_id: InstrumentId) -> Params {
+    Params::new(
+        [(
+            "instrument_id".to_string(),
+            Value::String(instrument_id.to_string()),
+        )]
+        .into(),
+    )
+}
+
+fn subscribe_public_trades(client: &mut LighterDataClient, instrument_id: InstrumentId) {
+    client
+        .subscribe(SubscribeCustomData::new(
+            Some(client_id()),
+            None,
+            DataType::new(
+                LIGHTER_PUBLIC_TRADE,
+                Some(public_trade_metadata(instrument_id)),
+                None,
+            ),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe public trades");
+}
+
+fn unsubscribe_public_trades(client: &mut LighterDataClient, instrument_id: InstrumentId) {
+    client
+        .unsubscribe(&UnsubscribeCustomData::new(
+            Some(client_id()),
+            None,
+            DataType::new(
+                LIGHTER_PUBLIC_TRADE,
+                Some(public_trade_metadata(instrument_id)),
+                None,
+            ),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("unsubscribe public trades");
+}
+
+fn subscribe_trade_ticks(client: &mut LighterDataClient, instrument_id: InstrumentId) {
+    client
+        .subscribe_trades(SubscribeTrades::new(
+            instrument_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe_trades");
+}
+
+fn unsubscribe_trade_ticks(client: &mut LighterDataClient, instrument_id: InstrumentId) {
+    client
+        .unsubscribe_trades(&UnsubscribeTrades::new(
+            instrument_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("unsubscribe_trades");
+}
+
+// The mock pushes a queued frame after the next subscribe ack, so a quote subscription delivers a
+// trade frame while the shared trade channel is already open
+fn subscribe_quotes(client: &mut LighterDataClient, instrument_id: InstrumentId) {
+    client
+        .subscribe_quotes(SubscribeQuotes::new(
+            instrument_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe_quotes");
+}
+
+fn public_trade_from_event(event: &DataEvent) -> Option<LighterPublicTrade> {
+    let DataEvent::Data(Data::Custom(custom)) = event else {
+        return None;
+    };
+    assert_eq!(
+        custom.data_type,
+        lighter_public_trade_data_type(eth_perp_id())
+    );
+    Some(
+        custom
+            .data
+            .as_any()
+            .downcast_ref::<LighterPublicTrade>()
+            .expect("expected LighterPublicTrade")
+            .clone(),
+    )
+}
+
+/// Collects the trade ticks and public trades emitted within `window`.
+async fn collect_trade_events(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    window: Duration,
+) -> (Vec<TradeTick>, Vec<LighterPublicTrade>) {
+    let mut ticks = Vec::new();
+    let mut public_trades = Vec::new();
+    let deadline = tokio::time::Instant::now() + window;
+    while let Ok(Some(event)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        if let DataEvent::Data(Data::Trade(tick)) = event {
+            ticks.push(tick);
+        } else if let Some(public_trade) = public_trade_from_event(&event) {
+            public_trades.push(public_trade);
+        }
+    }
+
+    (ticks, public_trades)
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_public_trades_pair_with_trade_ticks_on_one_ws_subscription() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    state.enqueue_push(load_json("ws_trade_update.json")).await;
+
+    let instrument_id = eth_perp_id();
+    subscribe_public_trades(&mut client, instrument_id);
+    subscribe_trade_ticks(&mut client, instrument_id);
+
+    let (ticks, public_trades) = collect_trade_events(&mut rx, Duration::from_millis(500)).await;
+    let subscribes = state.subscribes().await;
+    assert_eq!(
+        subscribes.len(),
+        1,
+        "trade channel must subscribe exactly once"
+    );
+    assert_eq!(subscribes[0]["channel"], "trade/0");
+    assert_eq!(ticks.len(), 1);
+    assert_eq!(public_trades.len(), 1);
+
+    let (tick, public) = (&ticks[0], &public_trades[0]);
+    assert_eq!(public.instrument_id, instrument_id);
+    assert_eq!(public.trade_id, tick.trade_id.to_string());
+    assert_eq!(public.price, tick.price);
+    assert_eq!(public.size, tick.size);
+    assert_eq!(public.aggressor_side, tick.aggressor_side);
+    assert_eq!(public.block_time, tick.ts_event);
+    assert_eq!(public.ts_init, tick.ts_init);
+    assert_eq!(public.ts_event, UnixNanos::from(1_773_854_156_686_065_000));
+    assert_eq!(
+        public.block_time,
+        UnixNanos::from(1_773_854_156_654_000_000)
+    );
+    assert_eq!(public.trade_type, LighterTradeType::Trade);
+    assert_eq!(public.tx_hash, "019f2b9c");
+    assert_eq!(public.block_height, 198_321_831);
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_unsubscribe_trade_ticks_keeps_public_trades() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    let instrument_id = eth_perp_id();
+    state.enqueue_push(load_json("ws_trade_update.json")).await;
+    subscribe_trade_ticks(&mut client, instrument_id);
+
+    let (ticks, public_trades) = collect_trade_events(&mut rx, Duration::from_millis(500)).await;
+    assert_eq!(ticks.len(), 1);
+    assert!(public_trades.is_empty(), "public trades are opt-in");
+
+    subscribe_public_trades(&mut client, instrument_id);
+    unsubscribe_trade_ticks(&mut client, instrument_id);
+    state.assert_no_unsubscribes().await;
+
+    state.enqueue_push(load_json("ws_trade_update.json")).await;
+    subscribe_quotes(&mut client, instrument_id);
+
+    let (ticks, public_trades) = collect_trade_events(&mut rx, Duration::from_millis(500)).await;
+    assert!(ticks.is_empty(), "unsubscribed ticks must not be emitted");
+    assert_eq!(public_trades.len(), 1);
+    let channels: Vec<Value> = state
+        .subscribes()
+        .await
+        .iter()
+        .map(|subscribe| subscribe["channel"].clone())
+        .collect();
+    assert_eq!(channels, [json!("trade/0"), json!("ticker/0")]);
+
+    unsubscribe_public_trades(&mut client, instrument_id);
+    await_unsubscribe_count(&state, 1).await;
+    assert_eq!(state.unsubscribes().await[0]["channel"], "trade/0");
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_unsubscribe_public_trades_keeps_trade_ticks() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    let instrument_id = eth_perp_id();
+    state.enqueue_push(load_json("ws_trade_update.json")).await;
+    subscribe_public_trades(&mut client, instrument_id);
+
+    let (ticks, public_trades) = collect_trade_events(&mut rx, Duration::from_millis(500)).await;
+    assert!(ticks.is_empty(), "public trades alone must not emit ticks");
+    assert_eq!(public_trades.len(), 1);
+
+    subscribe_trade_ticks(&mut client, instrument_id);
+    unsubscribe_public_trades(&mut client, instrument_id);
+    state.assert_no_unsubscribes().await;
+
+    state.enqueue_push(load_json("ws_trade_update.json")).await;
+    subscribe_quotes(&mut client, instrument_id);
+
+    let (ticks, public_trades) = collect_trade_events(&mut rx, Duration::from_millis(500)).await;
+    assert_eq!(ticks.len(), 1);
+    assert!(
+        public_trades.is_empty(),
+        "unsubscribed public trades must not be emitted"
+    );
+    let channels: Vec<Value> = state
+        .subscribes()
+        .await
+        .iter()
+        .map(|subscribe| subscribe["channel"].clone())
+        .collect();
+    assert_eq!(channels, [json!("trade/0"), json!("ticker/0")]);
+
+    unsubscribe_trade_ticks(&mut client, instrument_id);
+    await_unsubscribe_count(&state, 1).await;
+    assert_eq!(state.unsubscribes().await[0]["channel"], "trade/0");
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_subscribe_public_trades_requires_instrument_metadata() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    let err = client
+        .subscribe(SubscribeCustomData::new(
+            Some(client_id()),
+            None,
+            DataType::new(LIGHTER_PUBLIC_TRADE, None, None),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect_err("subscription without instrument metadata must fail");
+
+    assert!(
+        err.to_string()
+            .contains("LighterPublicTrade subscriptions require metadata['instrument_id']"),
+        "{err}",
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(state.subscribes().await.is_empty());
+
+    client.disconnect().await.expect("disconnect");
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_subscribe_mark_index_funding_share_one_ws_subscription() {
@@ -2089,6 +2387,73 @@ async fn test_request_trades_emits_response() {
         assert_eq!(response.instrument_ids, vec![eth_perp_id()]);
         assert_eq!(response.data.len(), 1);
     }
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_public_trades_emits_response() {
+    let (addr, _state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    let instrument_id = eth_perp_id();
+    let data_type = DataType::new(
+        LIGHTER_PUBLIC_TRADE,
+        Some(public_trade_metadata(instrument_id)),
+        None,
+    );
+    client
+        .request_data(RequestCustomData::new(
+            client_id(),
+            data_type.clone(),
+            None,
+            None,
+            NonZeroUsize::new(50),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_data");
+
+    let event = next_event_matching(&mut rx, Duration::from_secs(2), |e| {
+        matches!(e, DataEvent::Response(DataResponse::Data(_)))
+    })
+    .await
+    .expect("expected custom data response");
+
+    let DataEvent::Response(DataResponse::Data(response)) = event else {
+        unreachable!();
+    };
+    let expected_identifier = instrument_id.to_string();
+    assert_eq!(response.data_type.type_name(), LIGHTER_PUBLIC_TRADE);
+    assert_eq!(response.data_type.metadata(), data_type.metadata());
+    assert_eq!(
+        response.data_type.identifier(),
+        Some(expected_identifier.as_str()),
+    );
+
+    let trades = response
+        .data
+        .as_ref()
+        .downcast_ref::<Vec<CustomData>>()
+        .expect("expected Vec<CustomData> payload");
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].data_type, response.data_type);
+    let trade = trades[0]
+        .data
+        .as_any()
+        .downcast_ref::<LighterPublicTrade>()
+        .expect("expected LighterPublicTrade");
+    assert_eq!(trade.instrument_id, instrument_id);
+    assert_eq!(trade.trade_id, "19211490282");
+    assert_eq!(trade.ts_event, UnixNanos::from(1_777_945_103_092_648_000));
+    assert_eq!(trade.block_time, UnixNanos::from(1_777_945_103_092_000_000));
+    assert_eq!(trade.block_height, 227_557_648);
+    assert_eq!(trade.bid_account_id, 281_474_976_639_642);
 
     client.disconnect().await.expect("disconnect");
 }

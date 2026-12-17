@@ -45,6 +45,7 @@ use zeroize::Zeroize;
 
 use crate::{
     common::enums::{LighterCandleResolution, LighterTxStatus},
+    data_types::LighterPublicTrade,
     http::models::{LighterOrder, LighterPriceLevel, LighterTrade, deserialize_tx_metadata},
 };
 
@@ -64,6 +65,8 @@ pub(crate) const TX_ID_PREFIX: &str = "tx:";
 #[derive(Clone, Debug)]
 pub enum NautilusWsMessage {
     Trades(Vec<TradeTick>),
+    /// Public trades of a market whose [`LighterPublicTrade`] output is enabled.
+    PublicTrades(Vec<LighterPublicTrade>),
     Quote(QuoteTick),
     Deltas(OrderBookDeltas),
     Depth(Box<OrderBookDepth>),

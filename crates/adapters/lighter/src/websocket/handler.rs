@@ -28,7 +28,7 @@ use std::{
 };
 
 use ahash::AHashMap;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use nautilus_core::{
     AtomicTime,
@@ -41,7 +41,11 @@ use nautilus_live::book::{
     recovery::{BookRecoveryOutcome, BookRecoveryState},
     snapshot::{PendingSnapshot, SnapshotGate},
 };
-use nautilus_model::{identifiers::AccountId, instruments::InstrumentAny, types::Currency};
+use nautilus_model::{
+    identifiers::{AccountId, InstrumentId},
+    instruments::{Instrument, InstrumentAny},
+    types::Currency,
+};
 use nautilus_network::{
     RECONNECTED,
     error::SendError,
@@ -84,7 +88,10 @@ use crate::{
         enums::LighterCandleResolution,
         rate_limit::LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY,
     },
-    http::models::{LighterOrder, LighterTrade},
+    http::{
+        models::{LighterOrder, LighterTrade},
+        parse::parse_public_trade,
+    },
 };
 
 // Lighter control-frame `type` field values that fall outside the typed
@@ -261,6 +268,7 @@ pub(super) struct FeedHandler {
     ignored_completions: AHashMap<Ustr, CompletionKind>,
     next_subscription_generation: u64,
     instruments: Arc<DashMap<i64, InstrumentAny>>,
+    public_trade_instruments: Arc<DashSet<InstrumentId>>,
     book: BookSyncTracker,
     book_snapshot_timeout: Duration,
     last_candles: AHashMap<(i64, LighterCandleResolution), LighterWsCandle>,
@@ -370,6 +378,7 @@ impl FeedHandler {
             ignored_completions: AHashMap::new(),
             next_subscription_generation: 1,
             instruments: Arc::default(),
+            public_trade_instruments: Arc::default(),
             book: BookSyncTracker::default(),
             book_snapshot_timeout,
             last_candles: AHashMap::new(),
@@ -385,6 +394,14 @@ impl FeedHandler {
         instruments: Arc<DashMap<i64, InstrumentAny>>,
     ) -> Self {
         self.instruments = instruments;
+        self
+    }
+
+    pub(super) fn with_public_trade_instruments(
+        mut self,
+        public_trade_instruments: Arc<DashSet<InstrumentId>>,
+    ) -> Self {
+        self.public_trade_instruments = public_trade_instruments;
         self
     }
 
@@ -1860,19 +1877,39 @@ impl FeedHandler {
             return Vec::new();
         };
 
-        let mut ticks = Vec::with_capacity(trades.len() + liquidation_trades.len());
+        let instrument = instrument.value();
+        let count = trades.len() + liquidation_trades.len();
+        let mut ticks = Vec::with_capacity(count);
+
         for trade in trades.iter().chain(liquidation_trades.iter()) {
-            match parse_ws_trade_tick(trade, instrument.value(), ts_init) {
+            match parse_ws_trade_tick(trade, instrument, ts_init) {
                 Ok(tick) => ticks.push(tick),
                 Err(e) => log::error!("Error parsing Lighter trade tick: {e}"),
             }
         }
 
-        if ticks.is_empty() {
-            Vec::new()
-        } else {
-            vec![NautilusWsMessage::Trades(ticks)]
+        let mut messages = Vec::with_capacity(2);
+        if !ticks.is_empty() {
+            messages.push(NautilusWsMessage::Trades(ticks));
         }
+
+        // Build the opt-in public trades only while a consumer has enabled them
+        if self.public_trade_instruments.contains(&instrument.id()) {
+            let mut public_trades = Vec::with_capacity(count);
+
+            for trade in trades.iter().chain(liquidation_trades.iter()) {
+                match parse_public_trade(trade, instrument, ts_init) {
+                    Ok(public_trade) => public_trades.push(public_trade),
+                    Err(e) => log::error!("Error parsing Lighter public trade: {e}"),
+                }
+            }
+
+            if !public_trades.is_empty() {
+                messages.push(NautilusWsMessage::PublicTrades(public_trades));
+            }
+        }
+
+        messages
     }
 
     fn handle_market_stats(
@@ -2573,6 +2610,7 @@ mod tests {
         include_str!("../../test_data/ws_user_stats_with_position.json");
     const WS_MARKET_STATS_UPDATE_SINGLE: &str =
         include_str!("../../test_data/ws_market_stats_update_single.json");
+    const WS_TRADE_UPDATE: &str = include_str!("../../test_data/ws_trade_update.json");
     const WS_MARKET_STATS_UPDATE_ALL: &str =
         include_str!("../../test_data/ws_market_stats_update_all.json");
     const WS_SPOT_MARKET_STATS_UPDATE_SINGLE: &str =
@@ -4777,6 +4815,51 @@ mod tests {
         let messages = strip_account_marker(handler.handle_frame(frame, UnixNanos::from(11)));
 
         assert!(messages.is_empty());
+    }
+
+    #[rstest]
+    fn handle_frame_trade_builds_public_trades_only_when_enabled() {
+        let mut handler = make_handler_with_account();
+        let frame: LighterWsFrame = serde_json::from_str(WS_TRADE_UPDATE).unwrap();
+
+        let messages = handler.handle_frame(frame.clone(), UnixNanos::from(7));
+
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(&messages[0], NautilusWsMessage::Trades(ticks) if ticks.len() == 1));
+
+        let instrument_id = stub_eth_perp_instrument().id();
+        handler.public_trade_instruments.insert(instrument_id);
+        let messages = handler.handle_frame(frame, UnixNanos::from(7));
+
+        assert_eq!(messages.len(), 2);
+        let NautilusWsMessage::Trades(ticks) = &messages[0] else {
+            panic!("expected trade ticks, was {:?}", messages[0]);
+        };
+        let NautilusWsMessage::PublicTrades(public_trades) = &messages[1] else {
+            panic!("expected public trades, was {:?}", messages[1]);
+        };
+        let (tick, public) = (&ticks[0], &public_trades[0]);
+        assert_eq!(public.instrument_id, instrument_id);
+        assert_eq!(public.trade_id, tick.trade_id.to_string());
+        assert_eq!(public.trade_id, "16164557907");
+        assert_eq!(public.price, tick.price);
+        assert_eq!(public.size, tick.size);
+        assert_eq!(public.aggressor_side, tick.aggressor_side);
+        assert_eq!(public.block_time, tick.ts_event);
+        assert_eq!(
+            public.block_time,
+            UnixNanos::from(1_773_854_156_654_000_000)
+        );
+        assert_eq!(public.ts_event, UnixNanos::from(1_773_854_156_686_065_000));
+        assert_eq!(public.ts_init, tick.ts_init);
+        assert_eq!(public.tx_hash, "019f2b9c");
+        assert_eq!(public.block_height, 198_321_831);
+        assert_eq!(public.ask_id, 281_476_612_587_355);
+        assert_eq!(public.bid_id, 562_948_334_068_259);
+        assert_eq!(public.ask_client_id, 363_283);
+        assert_eq!(public.bid_client_id, 23_004_521_241);
+        assert_eq!(public.ask_account_id, 57_890);
+        assert_eq!(public.bid_account_id, 317_068);
     }
 
     #[rstest]

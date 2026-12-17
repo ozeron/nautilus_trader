@@ -340,19 +340,20 @@ if it is wrong. The Python binding does not prompt; review the active environmen
 
 ## Data subscriptions
 
-| Data type            | Sub.         | Snapshot | Hist. | Nautilus type       | Notes                                                 |
-| -------------------- | ------------ | -------- | ----- | ------------------- | ----------------------------------------------------- |
-| Instrument metadata  | Cache replay | ✓        | -     | `InstrumentAny`     | Loaded from `orderBookDetails`.                       |
-| Order book deltas    | ✓            | ✓        | -     | `OrderBookDeltas`   | `L2_MBP`; history *Not supported by Lighter*.         |
-| Order book depth     | ✓            | -        | -     | `OrderBookDepth`    | Live top-10; REST *Not currently implemented*.        |
-| Order book snapshots | -            | ✓        | -     | `OrderBook`         | REST snapshot; aggregates up to 250 orders per side.  |
-| Quote ticks          | ✓            | -        | -     | `QuoteTick`         | Live BBO; history *Not supported by Lighter*.         |
-| Trade ticks          | ✓            | -        | ✓     | `TradeTick`         | WebSocket trades; public `recentTrades` REST history. |
-| Bars                 | ✓            | -        | ✓     | `Bar`               | WebSocket candle stream; REST history for backfill.   |
-| Mark prices          | ✓            | -        | -     | `MarkPriceUpdate`   | Perp market stats stream.                             |
-| Index prices         | ✓            | -        | -     | `IndexPriceUpdate`  | Market and spot stats streams.                        |
-| Funding rates        | ✓            | -        | ✓     | `FundingRateUpdate` | Current estimates and REST hourly history.            |
-| Instrument status    | REST         | ✓        | -     | `InstrumentStatus`  | `active` / `inactive` snapshots.                      |
+| Data type            | Sub.         | Snapshot | Hist. | Nautilus type        | Notes                                                 |
+| -------------------- | ------------ | -------- | ----- | -------------------- | ----------------------------------------------------- |
+| Instrument metadata  | Cache replay | ✓        | -     | `InstrumentAny`      | Loaded from `orderBookDetails`.                       |
+| Order book deltas    | ✓            | ✓        | -     | `OrderBookDeltas`    | `L2_MBP`; history *Not supported by Lighter*.         |
+| Order book depth     | ✓            | -        | -     | `OrderBookDepth`     | Live top-10; REST *Not currently implemented*.        |
+| Order book snapshots | -            | ✓        | -     | `OrderBook`          | REST snapshot; aggregates up to 250 orders per side.  |
+| Quote ticks          | ✓            | -        | -     | `QuoteTick`          | Live BBO; history *Not supported by Lighter*.         |
+| Trade ticks          | ✓            | -        | ✓     | `TradeTick`          | WebSocket trades; public `recentTrades` REST history. |
+| Public trades        | ✓            | -        | ✓     | `LighterPublicTrade` | Opt-in custom data with transaction time and hash.    |
+| Bars                 | ✓            | -        | ✓     | `Bar`                | WebSocket candle stream; REST history for backfill.   |
+| Mark prices          | ✓            | -        | -     | `MarkPriceUpdate`    | Perp market stats stream.                             |
+| Index prices         | ✓            | -        | -     | `IndexPriceUpdate`   | Market and spot stats streams.                        |
+| Funding rates        | ✓            | -        | ✓     | `FundingRateUpdate`  | Current estimates and REST hourly history.            |
+| Instrument status    | REST         | ✓        | -     | `InstrumentStatus`   | `active` / `inactive` snapshots.                      |
 
 ### Order book data
 
@@ -392,6 +393,57 @@ produces no `InstrumentStatus`; the adapter logs a warning.
 
 Trade subscriptions use the public WebSocket stream. History uses public `/api/v1/recentTrades` without
 credentials. The adapter filters at most 100 trades to the requested time range without pagination.
+
+### Public trades
+
+`LighterPublicTrade` is an opt-in alternative to generic `TradeTick` for public order-flow research
+and execution attribution. `TradeTick.ts_event` is the block `timestamp` in milliseconds, which
+several transactions can share. `LighterPublicTrade` keeps the venue transaction metadata:
+
+| Field            | Type               | Description                                                    |
+| ---------------- | ------------------ | -------------------------------------------------------------- |
+| `instrument_id`  | `InstrumentId`     | Canonical Nautilus instrument ID.                              |
+| `price`          | `Price`            | Trade price at the instrument precision.                       |
+| `size`           | `Quantity`         | Trade size at the instrument precision.                        |
+| `aggressor_side` | `AggressorSide`    | `BUY` when the maker order is the ask.                         |
+| `trade_id`       | `str`              | Venue trade ID, equal to the matching `TradeTick.trade_id`.    |
+| `trade_type`     | `LighterTradeType` | `TRADE`, `LIQUIDATION`, `DELEVERAGE`, or `MARKET_SETTLEMENT`.  |
+| `tx_hash`        | `str`              | Hash of the transaction that executed the trade.               |
+| `block_height`   | `int`              | Height of the block that contains the transaction.             |
+| `block_time`     | `int`              | Block `timestamp` in nanoseconds; equals `TradeTick.ts_event`. |
+| `is_maker_ask`   | `bool`             | Whether the maker order is the ask.                            |
+| `ask_id`         | `int`              | Venue order index of the ask.                                  |
+| `bid_id`         | `int`              | Venue order index of the bid.                                  |
+| `ask_client_id`  | `int`              | Client order index of the ask.                                 |
+| `bid_client_id`  | `int`              | Client order index of the bid.                                 |
+| `ask_account_id` | `int`              | Account index of the ask.                                      |
+| `bid_account_id` | `int`              | Account index of the bid.                                      |
+| `ts_event`       | `int`              | Venue `transaction_time` (microseconds) in nanoseconds.        |
+| `ts_init`        | `int`              | UNIX timestamp in nanoseconds when the object was built.       |
+
+Subscribe with the canonical instrument ID in `metadata["instrument_id"]`:
+
+```python
+from nautilus_trader.adapters.lighter import LIGHTER_CLIENT_ID
+from nautilus_trader.adapters.lighter import LighterPublicTrade
+from nautilus_trader.model import DataType
+
+self.subscribe_data(
+    data_type=DataType(
+        LighterPublicTrade.__name__,
+        metadata={"instrument_id": str(self.instrument_id)},
+    ),
+    client_id=LIGHTER_CLIENT_ID,
+)
+```
+
+Public trades share the market's WebSocket `trade` channel with `TradeTick`: the first of the two
+subscriptions opens it, and the channel closes when the last one unsubscribes. Each type is emitted
+only while it is subscribed. The adapter builds public trades only for subscribed instruments.
+It drops a print with an unknown trade type, a negative or overflowing clock or block height, or a
+`*_str` identifier that differs from its integer, and logs an error; the `TradeTick` is unaffected.
+Each event is self-contained and Arrow-serializable for catalog recording. `RequestCustomData` uses
+the same recent-only `recentTrades` snapshot as historical trade requests.
 
 See [Funding rates](#funding-rates) for live and historical funding semantics.
 

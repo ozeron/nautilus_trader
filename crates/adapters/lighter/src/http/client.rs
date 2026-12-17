@@ -53,6 +53,7 @@ use crate::{
         symbol::{MarketRegistry, format_instrument_id_with_venue},
         urls::lighter_http_base_url,
     },
+    data_types::LighterPublicTrade,
     http::{
         error::{
             LighterHttpError, LighterHttpResult, create_lighter_http_timeout_error,
@@ -69,7 +70,7 @@ use crate::{
         parse::{
             parse_candle_bar, parse_funding_rate_update,
             parse_order_book_details_instruments_with_status, parse_order_book_snapshot,
-            parse_trade_tick, register_order_books,
+            parse_public_trade, parse_trade_tick, register_order_books,
         },
         query::{
             LighterAccountActiveOrdersQuery, LighterAccountInactiveOrdersQuery,
@@ -1198,6 +1199,28 @@ impl LighterHttpClient {
         let query = LighterRecentTradesQuery { market_id, limit };
         let response = self.inner.get_recent_trades(&query).await?;
         self.parse_trades(&response.trades, instrument)
+    }
+
+    /// Requests recent trades for an instrument and parses them into [`LighterPublicTrade`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument has not been registered, the request fails, or a trade
+    /// cannot be parsed.
+    pub async fn request_recent_public_trades(
+        &self,
+        instrument: &InstrumentAny,
+        limit: u16,
+    ) -> LighterHttpResult<Vec<LighterPublicTrade>> {
+        let market_id = self.market_index(instrument)?;
+        let query = LighterRecentTradesQuery { market_id, limit };
+        let response = self.inner.get_recent_trades(&query).await?;
+        let ts_init = self.generate_ts_init();
+        response
+            .trades
+            .iter()
+            .map(|trade| parse_public_trade(trade, instrument, ts_init).map_err(Into::into))
+            .collect()
     }
 
     /// Requests historical trades and parses them into [`TradeTick`]s.
