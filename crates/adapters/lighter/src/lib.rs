@@ -31,6 +31,7 @@
 //!
 //! Feature flags control code inclusion for Rust builds and Python bindings:
 //!
+//! - `arrow`: Enables Apache Arrow data support.
 //! - `examples`: Enables the crate's example binaries.
 //! - `extension-module`: Builds as a Python extension module.
 //! - `fuzz`: Enables libFuzzer integration for fuzz targets.
@@ -40,7 +41,7 @@
 //! - `python`: Enables Python bindings from [PyO3](https://pyo3.rs).
 //!
 //! Python bindings for the Lighter adapter are intentionally scoped to configuration,
-//! enums, factory wiring, and integrator revocation. Data and execution
+//! enums, custom data types, factory wiring, and integrator revocation. Data and execution
 //! clients are consumed directly through the Rust trait surface.
 //!
 //! # Integrator Attribution
@@ -71,6 +72,7 @@
 pub mod common;
 pub mod config;
 pub mod data;
+pub mod data_types;
 pub mod execution;
 pub mod factories;
 pub mod http;

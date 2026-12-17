@@ -624,10 +624,28 @@ pub enum LighterTriggerStatus {
 )]
 #[serde(rename_all = "kebab-case")]
 #[strum(ascii_case_insensitive, serialize_all = "kebab-case")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.lighter")
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(
+        eq,
+        eq_int,
+        module = "nautilus_trader.adapters.lighter",
+        from_py_object,
+        rename_all = "SCREAMING_SNAKE_CASE",
+    )
+)]
 pub enum LighterTradeType {
+    /// Regular order book match.
     Trade,
+    /// Liquidation of an account position.
     Liquidation,
+    /// Auto-deleveraging against an opposite position.
     Deleverage,
+    /// Settlement of a closing market.
     MarketSettlement,
     /// Forward-compatible fallback for any trade type the venue adds later.
     #[serde(other)]

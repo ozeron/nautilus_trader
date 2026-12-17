@@ -13,6 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+mod catalog;
 mod data_client;
 mod http;
 mod python;

@@ -16,8 +16,8 @@
 //! Python bindings from `pyo3`.
 //!
 //! Lighter's Python surface is intentionally narrow: configuration, environment
-//! selection, and factories. Data and execution clients are consumed directly
-//! through the Rust trait surface and are not exposed to Python.
+//! selection, custom data types, and factories. Data and execution clients are
+//! consumed directly through the Rust trait surface and are not exposed to Python.
 
 #![expect(
     clippy::missing_errors_doc,
@@ -27,6 +27,9 @@
 pub mod config;
 pub mod factories;
 
+#[cfg(feature = "arrow")]
+pub mod arrow;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
@@ -34,6 +37,7 @@ use nautilus_core::{
     python::{to_pyruntime_err, to_pyvalue_err},
     register_pyo3_constants,
 };
+use nautilus_model::data::ensure_rust_extractor_registered;
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -44,10 +48,11 @@ use crate::{
             LIGHTER_ROBINHOOD, LIGHTER_ROBINHOOD_CLIENT_ID, LIGHTER_ROBINHOOD_VENUE, LIGHTER_VENUE,
         },
         credential::Credential,
-        enums::{LighterDeployment, LighterEnvironment},
+        enums::{LighterDeployment, LighterEnvironment, LighterTradeType},
         urls::lighter_chain_id,
     },
     config::{LighterDataClientConfig, LighterExecutionClientConfig},
+    data_types::{LighterPublicTrade, register_lighter_custom_data},
     factories::{LighterDataClientFactory, LighterExecutionClientFactory},
     http::{
         client::{LighterHttpClient, LighterRawHttpClient},
@@ -202,7 +207,12 @@ pub fn lighter(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LighterDataClientFactory>()?;
     m.add_class::<LighterExecutionClientConfig>()?;
     m.add_class::<LighterExecutionClientFactory>()?;
+    m.add_class::<LighterTradeType>()?;
+    m.add_class::<LighterPublicTrade>()?;
     m.add_function(wrap_pyfunction!(py_revoke_lighter_integrator, m)?)?;
+
+    register_lighter_custom_data();
+    let _result = ensure_rust_extractor_registered::<LighterPublicTrade>();
 
     let registry = get_global_pyo3_registry();
 

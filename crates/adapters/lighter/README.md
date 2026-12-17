@@ -40,6 +40,7 @@ credentials, and connection setup.
 
 Feature flags control code inclusion for Rust builds and Python bindings:
 
+- `arrow`: Enables Apache Arrow data support.
 - `examples`: Enables the crate's example binaries.
 - `extension-module`: Builds as a Python extension module.
 - `fuzz`: Enables libFuzzer integration for fuzz targets.
@@ -48,8 +49,8 @@ Feature flags control code inclusion for Rust builds and Python bindings:
   to use 128-bit value types.
 - `python`: Enables Python bindings from [PyO3](https://pyo3.rs).
 
-Python bindings are intentionally narrow: configuration, enums, factory wiring, and the
-integrator revocation operation. Data and execution clients are consumed directly through the Rust
+Python bindings are intentionally narrow: configuration, enums, custom data types, factory
+wiring, and the integrator revocation operation. Data and execution clients are consumed directly through the Rust
 trait surface.
 
 ## Integrator attribution

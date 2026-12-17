@@ -32,13 +32,14 @@ use rust_decimal::Decimal;
 
 use crate::{
     common::{
-        enums::{LighterMarketStatus, LighterProductType},
+        enums::{LighterMarketStatus, LighterProductType, LighterTradeType},
         parse::{
-            funding_rate_from_percent, parse_millis_to_nanos, parse_secs_to_nanos,
-            price_from_decimal, quantity_from_decimal,
+            funding_rate_from_percent, parse_micros_to_nanos, parse_millis_to_nanos,
+            parse_secs_to_nanos, price_from_decimal, quantity_from_decimal,
         },
         symbol::{MARKET_ID_INFO_KEY, MarketRegistry, format_instrument_id_with_venue},
     },
+    data_types::LighterPublicTrade,
     http::models::{
         LighterCandle, LighterFunding, LighterFundingDirection, LighterOrderBook,
         LighterOrderBookOrders, LighterPerpOrderBookDetail, LighterSimpleOrder,
@@ -188,6 +189,83 @@ pub fn parse_trade_tick(
         ts_init,
     )
     .context("failed to construct TradeTick from Lighter trade")
+}
+
+/// Parses a Lighter trade into a [`LighterPublicTrade`].
+///
+/// # Errors
+///
+/// Returns an error if the price or size is invalid, the trade type is unknown, a timestamp
+/// or block height is negative or overflows, or a `*_str` identifier differs from its integer.
+pub fn parse_public_trade(
+    trade: &LighterTrade,
+    instrument: &InstrumentAny,
+    ts_init: UnixNanos,
+) -> anyhow::Result<LighterPublicTrade> {
+    anyhow::ensure!(
+        trade.trade_type != LighterTradeType::Other,
+        "unknown Lighter trade type for trade {}",
+        trade.trade_id,
+    );
+    anyhow::ensure!(
+        trade.block_height >= 0,
+        "negative Lighter block_height {} for trade {}",
+        trade.block_height,
+        trade.trade_id,
+    );
+
+    let price = price_from_decimal(trade.price, instrument.price_precision())?;
+    let size = quantity_from_decimal(trade.size, instrument.size_precision())?;
+    let trade_id = checked_trade_field(trade.trade_id, trade.trade_id_str.as_deref(), "trade_id")?;
+    let ask_id = checked_trade_field(trade.ask_id, trade.ask_id_str.as_deref(), "ask_id")?;
+    let bid_id = checked_trade_field(trade.bid_id, trade.bid_id_str.as_deref(), "bid_id")?;
+    let ask_client_id = checked_trade_field(
+        trade.ask_client_id,
+        trade.ask_client_id_str.as_deref(),
+        "ask_client_id",
+    )?;
+    let bid_client_id = checked_trade_field(
+        trade.bid_client_id,
+        trade.bid_client_id_str.as_deref(),
+        "bid_client_id",
+    )?;
+
+    let timestamp_ms =
+        u64::try_from(trade.timestamp).context("negative Lighter trade timestamp")?;
+    let transaction_time_us =
+        u64::try_from(trade.transaction_time).context("negative Lighter trade transaction_time")?;
+
+    Ok(LighterPublicTrade::new(
+        instrument.id(),
+        price,
+        size,
+        aggressor_side_from_is_maker_ask(trade.is_maker_ask),
+        trade_id.to_string(),
+        trade.trade_type,
+        trade.tx_hash.clone(),
+        trade.block_height,
+        parse_millis_to_nanos(timestamp_ms)?,
+        trade.is_maker_ask,
+        ask_id,
+        bid_id,
+        ask_client_id,
+        bid_client_id,
+        trade.ask_account_id,
+        trade.bid_account_id,
+        parse_micros_to_nanos(transaction_time_us)?,
+        ts_init,
+    ))
+}
+
+// The venue sends some integer fields twice; the string twin must spell the same value
+fn checked_trade_field(value: i64, text: Option<&str>, field: &str) -> anyhow::Result<i64> {
+    if let Some(text) = text {
+        anyhow::ensure!(
+            text == value.to_string(),
+            "Lighter trade {field}_str `{text}` differs from {field} {value}",
+        );
+    }
+    Ok(value)
 }
 
 /// Parses a Lighter candle into a Nautilus [`Bar`].
@@ -1875,5 +1953,108 @@ mod tests {
         let tick = parse_trade_tick(&trade, &instrument, UnixNanos::from(1)).unwrap();
 
         assert_eq!(tick, expected);
+    }
+
+    #[rstest]
+    #[case::maker_bid(false)]
+    #[case::maker_ask(true)]
+    fn test_parse_public_trade_matches_trade_tick(#[case] is_maker_ask: bool) {
+        let instrument = create_test_instrument();
+        let trade = stub_trade(is_maker_ask);
+
+        let tick = parse_trade_tick(&trade, &instrument, UnixNanos::from(1)).unwrap();
+        let public = parse_public_trade(&trade, &instrument, UnixNanos::from(1)).unwrap();
+
+        assert_eq!(public.instrument_id, tick.instrument_id);
+        assert_eq!(public.price, tick.price);
+        assert_eq!(public.size, tick.size);
+        assert_eq!(public.aggressor_side, tick.aggressor_side);
+        assert_eq!(public.trade_id, tick.trade_id.to_string());
+        assert_eq!(public.block_time, tick.ts_event);
+        assert_eq!(public.ts_init, tick.ts_init);
+        assert_eq!(public.is_maker_ask, is_maker_ask);
+    }
+
+    #[rstest]
+    fn test_parse_public_trade_keeps_transaction_clock_and_order_ids() {
+        let instrument = create_test_instrument();
+
+        let public =
+            parse_public_trade(&stub_trade(false), &instrument, UnixNanos::from(1)).unwrap();
+
+        assert_eq!(public.ts_event, UnixNanos::from(1_777_941_384_181_586_000));
+        assert_eq!(
+            public.block_time,
+            UnixNanos::from(1_777_941_384_181_000_000)
+        );
+        assert_eq!(public.trade_type, LighterTradeType::Trade);
+        assert_eq!(public.tx_hash, "000000128b1ee814");
+        assert_eq!(public.block_height, 227_535_535);
+        assert_eq!(public.ask_id, 281_476_929_510_102);
+        assert_eq!(public.bid_id, 562_947_905_631_053);
+        assert_eq!(public.ask_client_id, 0);
+        assert_eq!(public.bid_client_id, 7_001_011_966);
+        assert_eq!(public.ask_account_id, 91249);
+        assert_eq!(public.bid_account_id, 281_474_976_618_239);
+        assert_eq!(public.maker_order_id(), 562_947_905_631_053);
+        assert_eq!(public.taker_order_id(), 281_476_929_510_102);
+    }
+
+    #[rstest]
+    fn test_parse_public_trade_accepts_missing_string_ids() {
+        let instrument = create_test_instrument();
+        let mut trade = stub_trade(false);
+        trade.trade_id_str = None;
+        trade.ask_id_str = None;
+        trade.bid_id_str = None;
+        trade.ask_client_id_str = None;
+        trade.bid_client_id_str = None;
+
+        let public = parse_public_trade(&trade, &instrument, UnixNanos::from(1)).unwrap();
+
+        assert_eq!(public.trade_id, "19209006902");
+        assert_eq!(public.bid_client_id, 7_001_011_966);
+    }
+
+    #[rstest]
+    #[case::unknown_trade_type(
+        |t: &mut LighterTrade| t.trade_type = LighterTradeType::Other,
+        "unknown Lighter trade type"
+    )]
+    #[case::negative_timestamp(|t: &mut LighterTrade| t.timestamp = -1, "negative Lighter trade timestamp")]
+    #[case::negative_transaction_time(
+        |t: &mut LighterTrade| t.transaction_time = -1,
+        "negative Lighter trade transaction_time"
+    )]
+    #[case::overflowing_transaction_time(
+        |t: &mut LighterTrade| t.transaction_time = i64::MAX,
+        "overflows when scaled to nanoseconds"
+    )]
+    #[case::negative_block_height(|t: &mut LighterTrade| t.block_height = -1, "negative Lighter block_height")]
+    #[case::trade_id_str(
+        |t: &mut LighterTrade| t.trade_id_str = Some("1".to_string()),
+        "trade_id_str `1` differs from trade_id 19209006902"
+    )]
+    #[case::ask_id_str(|t: &mut LighterTrade| t.ask_id_str = Some("1".to_string()), "ask_id_str")]
+    #[case::bid_id_str(|t: &mut LighterTrade| t.bid_id_str = Some("1".to_string()), "bid_id_str")]
+    #[case::ask_client_id_str(
+        |t: &mut LighterTrade| t.ask_client_id_str = Some("1".to_string()),
+        "ask_client_id_str"
+    )]
+    #[case::bid_client_id_str(
+        |t: &mut LighterTrade| t.bid_client_id_str = Some("1".to_string()),
+        "bid_client_id_str"
+    )]
+    fn test_parse_public_trade_rejects_invalid_trade(
+        #[case] corrupt: fn(&mut LighterTrade),
+        #[case] expected: &str,
+    ) {
+        let instrument = create_test_instrument();
+        let mut trade = stub_trade(false);
+        corrupt(&mut trade);
+
+        let err = parse_public_trade(&trade, &instrument, UnixNanos::from(1)).unwrap_err();
+
+        assert!(err.to_string().contains(expected), "{err}");
     }
 }
