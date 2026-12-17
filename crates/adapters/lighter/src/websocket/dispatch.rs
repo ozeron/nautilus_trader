@@ -27,7 +27,7 @@ use std::{
     num::NonZeroU64,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -35,7 +35,14 @@ use std::{
 use ahash::{AHashMap, AHashSet, RandomState};
 use anyhow::Context;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry, try_result::TryResult};
-use nautilus_common::messages::execution::{CancelOrder, ModifyOrder};
+use nautilus_common::{
+    live::sender::EventSender,
+    messages::{
+        SystemEvent,
+        execution::{CancelOrder, ModifyOrder},
+        system::{SocketState, SocketStateChange},
+    },
+};
 use nautilus_core::{
     AtomicTime, UUID4, UnixNanos,
     datetime::{MILLISECONDS_IN_SECOND, NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY},
@@ -45,7 +52,10 @@ use nautilus_execution::reconciliation::inferred_reconciliation_trade_ids;
 use nautilus_model::{
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{AccountState, OrderEventAny, OrderFilled},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, VenueOrderId},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue,
+        VenueOrderId,
+    },
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny, STOP_ORDER_TYPES},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
@@ -120,6 +130,8 @@ pub(crate) struct SignedCreate {
     pub(crate) index: i64,
     pub(crate) epoch: u64,
     pub(crate) nonce: i64,
+    pub(crate) key: u8,
+    pub(crate) hash: ustr::Ustr,
 }
 
 #[derive(Debug, Default)]
@@ -459,11 +471,13 @@ impl OrderIdentity {
         self.binding.lock().submission_nonce = Some(nonce);
     }
 
-    pub(crate) fn mark_signed_create(&self, epoch: u64, nonce: i64) {
+    pub(crate) fn mark_signed_create(&self, epoch: u64, nonce: i64, key: u8, hash: &str) {
         self.binding.lock().signed_create = Some(SignedCreate {
             index: self.client_order_index,
             epoch,
             nonce,
+            key,
+            hash: ustr::Ustr::from(hash),
         });
     }
 
@@ -560,7 +574,7 @@ impl OrderIdentity {
             && binding.create_resolution == CreateResolution::Pending
     }
 
-    fn confirm_submission(&self, client_order_index: i64, nonce: i64) -> bool {
+    fn confirm_submission(&self, cloid: &ClientOrderId, client_order_index: i64, nonce: i64) -> bool {
         if self.client_order_index != client_order_index {
             return false;
         }
@@ -571,7 +585,24 @@ impl OrderIdentity {
         {
             return false;
         }
-
+        if binding.create_resolution == CreateResolution::Pending {
+            // The same fields as every other receipt (`PendingSendTx::receipt`); a create this
+            // client did not sign (restored) has no key, hash or epoch.
+            let (key, hash, epoch) = binding.signed_create.map_or_else(
+                || ("-".to_string(), "-".to_string(), "-".to_string()),
+                |signed| {
+                    (
+                        signed.key.to_string(),
+                        signed.hash.to_string(),
+                        signed.epoch.to_string(),
+                    )
+                },
+            );
+            log::warn!(
+                "LIGHTER_TX stage=applied kind=create orders={cloid}:{client_order_index} \
+                 key={key} nonce={nonce} hash={hash} epoch={epoch}"
+            );
+        }
         binding.create_resolution = CreateResolution::Confirmed;
         true
     }
@@ -713,6 +744,44 @@ impl PendingSendTxKind {
         single
             .into_iter()
             .chain(grouped.iter().map(|(order, index)| (order, *index)))
+    }
+}
+
+impl PendingSendTx {
+    /// One structured receipt line per transaction stage (`LIGHTER_TX`).
+    pub(crate) fn receipt(&self, stage: &str) {
+        let (kind, orders) = self.kind.receipt_orders();
+        // Warn, not info: live nodes log at WARNING (CR005 live/runner.py) and every receipt must
+        // reach the log.
+        log::warn!(
+            "LIGHTER_TX stage={stage} kind={kind} orders={orders} key={} nonce={} hash={} epoch={}",
+            self.api_key_index,
+            self.nonce,
+            self.tx_hash,
+            self.connection_epoch,
+        );
+    }
+}
+
+impl PendingSendTxKind {
+    /// The receipt's kind and orders (`cid:client index` for creates).
+    pub(crate) fn receipt_orders(&self) -> (&'static str, String) {
+        match self {
+            PendingSendTxKind::Create { .. } | PendingSendTxKind::CreateGroup { .. } => (
+                "create",
+                self.creates()
+                    .map(|(order, index)| format!("{}:{index}", order.client_order_id()))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            PendingSendTxKind::Cancel {
+                client_order_id, ..
+            } => ("cancel", client_order_id.to_string()),
+            PendingSendTxKind::Modify {
+                client_order_id, ..
+            } => ("modify", client_order_id.to_string()),
+            PendingSendTxKind::Other => ("other", String::new()),
+        }
     }
 }
 
@@ -1160,7 +1229,116 @@ pub(crate) struct WsDispatchState {
     pending_order_actions: Arc<DashMap<ClientOrderId, PendingOrderActionState>>,
     unanswered_creates: Arc<Mutex<UnansweredCreates>>,
     pub(crate) pending_sendtx: Arc<Mutex<VecDeque<PendingSendTx>>>,
+    // The lost-create window: open from the synchronous claim of a lost create until its
+    // resolution ends ([`LostWindow`]). Opened, closed and read for a nonce update under the
+    // `pending_sendtx` lock.
+    lost_window: Arc<AtomicBool>,
+    // The highest nonce the venue accepted while the window was open (`i64::MIN`: none).
+    window_accepted: Arc<AtomicI64>,
+    // Lost creates resolved without their own answer, by connection epoch and hash: until that
+    // answer arrives (or the connection ends) no hashless answer on the connection is attributed.
+    answer_owed: Arc<Mutex<Vec<(u64, String)>>>,
+    // Latched once the nonce stream is ambiguous (see [`NonceAlarm`]).
+    nonce_alarm: Arc<NonceAlarm>,
     pub(crate) account_streams_ready: Arc<AccountStreamsReady>,
+}
+
+/// The claim on the lost-create window, held by its resolver; it owns the nonce gate once taken.
+///
+/// [`LostWindow::finish`] closes the window and releases the gate; [`LostWindow::resolved`]
+/// marks the outcome's events dispatched. Only then does dropping it publish `Connected` on
+/// [`NONCE_STREAM_ENDPOINT`], the one signal that the resolution is over. Dropped otherwise (an
+/// unresolved create, the deadline, a failed dispatch of the outcome, a cancelled or panicking
+/// task), it raises the nonce alarm, and closes the window if still open before the gate is
+/// released: fail closed.
+#[derive(Debug)]
+pub(crate) struct LostWindow {
+    dispatch: WsDispatchState,
+    pub(crate) gate: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    finished: bool,
+    resolved: bool,
+}
+
+impl LostWindow {
+    /// Ends the window resolved, unless the nonce alarm is up (`None`). Under the queue lock the
+    /// allocator is set once: from the venue's `nextNonce` and the floor of every nonce the venue
+    /// accepted (before the window, in it, and `applied`). The resolved create leaves the queue
+    /// owed its own answer, and the window closes; then the gate is released. Returns the nonce
+    /// the stream resumes at and the create's queue entry.
+    pub(crate) fn finish(
+        &mut self,
+        account_index: i64,
+        api_key_index: u8,
+        venue_next: i64,
+        applied: Option<i64>,
+        create: Option<(u64, &str)>,
+    ) -> Option<(i64, Option<PendingSendTx>)> {
+        let dispatch = &self.dispatch;
+        let mut queue = dispatch.pending_sendtx.lock();
+        if dispatch.nonce_stream_ambiguous() {
+            return None;
+        }
+        let accepted = dispatch.window_accepted.load(Ordering::Acquire);
+        let floor = [
+            dispatch.nonce_manager.baseline(account_index, api_key_index),
+            applied,
+            (accepted != i64::MIN).then_some(accepted),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        let next = floor.map_or(venue_next, |floor| venue_next.max(floor + 1));
+        dispatch
+            .nonce_manager
+            .refresh(account_index, api_key_index, next);
+        let pending = create.and_then(|(epoch, hash)| {
+            let position = pending_position_by_hash(&queue, epoch, hash)?;
+            let pending = queue.remove(position)?;
+            dispatch.answer_owed.lock().push((epoch, hash.to_string()));
+            Some(pending)
+        });
+        dispatch.lost_window.store(false, Ordering::Release);
+        drop(queue);
+        self.finished = true;
+        self.gate = None;
+        Some((next, pending))
+    }
+
+    /// The finished resolution's events were dispatched: the claim, dropped, reports `Connected`.
+    pub(crate) fn resolved(&mut self) {
+        assert!(self.finished, "a lost create is resolved only after its window finished");
+        self.resolved = true;
+    }
+}
+
+impl Drop for LostWindow {
+    fn drop(&mut self) {
+        if self.resolved {
+            self.dispatch.publish_nonce_stream(SocketState::Connected);
+            return;
+        }
+        self.dispatch.raise_nonce_alarm();
+        if !self.finished {
+            let _queue = self.dispatch.pending_sendtx.lock();
+            self.dispatch.lost_window.store(false, Ordering::Release);
+        }
+        // The gate (a field) is released after this.
+    }
+}
+
+/// The endpoint on which the client reports the nonce stream: `Connected` once a lost create is
+/// resolved and the stream resumes, `Disconnected` for the nonce alarm (never followed by
+/// `Connected`). CR005's exec guard resumes on the first and stops the session on the second.
+pub(crate) const NONCE_STREAM_ENDPOINT: &str = "lighter-nonce-stream";
+
+/// The nonce stream is ambiguous when an answer cannot be attributed by hash in the lost-create
+/// window or while a resolved lost create still owes its answer, or when a resolution ends
+/// unfinished: the client no longer knows which nonces the venue will apply. From then on no
+/// refusal resyncs the stream and the alarm stops the session (the closer takes custody).
+#[derive(Debug, Default)]
+struct NonceAlarm {
+    raised: AtomicBool,
+    sender: Mutex<Option<(EventSender<SystemEvent>, ClientId, Venue)>>,
 }
 
 type UnansweredCreates = AHashMap<(u8, i64), Vec<PendingSendTx>>;
@@ -1381,6 +1559,10 @@ impl WsDispatchState {
             pending_order_actions: Arc::new(DashMap::new()),
             unanswered_creates: Arc::new(Mutex::new(AHashMap::new())),
             pending_sendtx: Arc::new(Mutex::new(VecDeque::new())),
+            lost_window: Arc::new(AtomicBool::new(false)),
+            window_accepted: Arc::new(AtomicI64::new(i64::MIN)),
+            answer_owed: Arc::new(Mutex::new(Vec::new())),
+            nonce_alarm: Arc::new(NonceAlarm::default()),
             account_streams_ready: Arc::new(AccountStreamsReady::new()),
         }
     }
@@ -1391,6 +1573,7 @@ impl WsDispatchState {
     /// a late venue ACK to the next-head. In normal operation ACKs arrive in
     /// milliseconds; sustained queue growth indicates a stuck WS read loop.
     pub(crate) fn enqueue_pending_sendtx(&self, pending: PendingSendTx) {
+        pending.receipt("queued");
         for (order, _) in pending.kind.creates() {
             self.mark_order_submission(&order.client_order_id(), pending.nonce);
         }
@@ -1416,25 +1599,19 @@ impl WsDispatchState {
     /// Lighter does not always echo `tx_hash`. With two or more transactions
     /// in flight, FIFO attribution is unsafe because responses may arrive out
     /// of order.
+    #[cfg(test)]
     pub(crate) fn pop_pending_sendtx_if_only(
         &self,
         connection_epoch: u64,
     ) -> Option<PendingSendTx> {
         let mut queue = self.pending_sendtx.lock();
-        let mut matches = queue
-            .iter()
-            .enumerate()
-            .filter(|(_, pending)| pending.connection_epoch == connection_epoch);
-        let (position, pending) = matches.next()?;
-        if pending.batch_id.is_some() || matches.next().is_some() {
-            return None;
-        }
-
+        let position = sole_pending_position(&queue, connection_epoch, None)?;
         queue.remove(position)
     }
 
     /// Pop the sole pending entry only if its `submitted_at` is within
     /// `max_age_ms` of `now`.
+    #[cfg(test)]
     pub(crate) fn pop_pending_sendtx_if_only_within(
         &self,
         connection_epoch: u64,
@@ -1443,16 +1620,7 @@ impl WsDispatchState {
     ) -> Option<PendingSendTx> {
         let cutoff_ns = now.as_u64().saturating_sub(max_age_ms * 1_000_000);
         let mut queue = self.pending_sendtx.lock();
-        let mut matches = queue
-            .iter()
-            .enumerate()
-            .filter(|(_, pending)| pending.connection_epoch == connection_epoch);
-        let (position, pending) = matches.next()?;
-        let fresh = pending.submitted_at.as_u64() >= cutoff_ns;
-        if pending.batch_id.is_some() || matches.next().is_some() || !fresh {
-            return None;
-        }
-
+        let position = sole_pending_position(&queue, connection_epoch, Some(cutoff_ns))?;
         queue.remove(position)
     }
 
@@ -1479,12 +1647,211 @@ impl WsDispatchState {
         tx_hash: &str,
     ) -> Option<PendingSendTx> {
         let mut q = self.pending_sendtx.lock();
-
-        let pos = q.iter().position(|p| {
-            p.connection_epoch == connection_epoch && tx_hash_matches(&p.tx_hash, tx_hash)
-        })?;
-
+        let pos = pending_position_by_hash(&q, connection_epoch, tx_hash)?;
         q.remove(pos)
+    }
+
+    /// Takes the transaction a sendTx answer names off the queue. Returns it, and whether this
+    /// answer must leave the nonce stream alone (no resync): in the lost-create window its
+    /// resolver owns the stream, and a resolved lost create's own late answer changes nothing.
+    /// For an acceptance (`accepted`: the account index) its nonce is recorded under the same
+    /// lock, so no resolver sees the tx answered without its nonce (see [`Self::nonce_accepted`]).
+    ///
+    /// In the window every answer must name a queued transaction by hash. While a resolved lost
+    /// create owes its answer on the connection, every answer there must be hashed: responses
+    /// can arrive out of order, so a hashless one may be that create's. Anything else raises
+    /// the nonce alarm. Otherwise stock: a hashless answer goes to the sole pending
+    /// transaction on its connection.
+    pub(crate) fn settle_pending_sendtx(
+        &self,
+        connection_epoch: u64,
+        answer: SendTxAnswer<'_>,
+        accepted: Option<i64>,
+    ) -> (Option<PendingSendTx>, bool) {
+        let mut queue = self.pending_sendtx.lock();
+        let window = self.lost_window_open();
+        let mut owed = self.answer_owed.lock();
+        let owes = owed.iter().any(|(epoch, _)| *epoch == connection_epoch);
+        let position = match answer {
+            SendTxAnswer::Hash(hash) => pending_position_by_hash(&queue, connection_epoch, hash),
+            SendTxAnswer::Hashless { .. } if window || owes => None,
+            SendTxAnswer::Hashless { not_before_ns } => {
+                sole_pending_position(&queue, connection_epoch, not_before_ns)
+            }
+        };
+        let pending = position.and_then(|position| queue.remove(position));
+        if let (Some(pending), Some(account_index)) = (&pending, accepted)
+            && pending.nonce_hold_until.is_some()
+        {
+            self.record_accepted(account_index, pending.api_key_index, pending.nonce);
+        }
+        let settles_owed = match (&pending, answer) {
+            (None, SendTxAnswer::Hash(hash)) => owed
+                .iter()
+                .position(|(epoch, owed)| *epoch == connection_epoch && tx_hash_matches(owed, hash))
+                .map(|position| owed.remove(position))
+                .is_some(),
+            _ => false,
+        };
+        let unattributed = pending.is_none()
+            && !settles_owed
+            && (window || (owes && matches!(answer, SendTxAnswer::Hashless { .. })));
+        if unattributed {
+            log::error!(
+                "Lighter sendTx answer {answer:?} on connection epoch {connection_epoch} names no \
+                 queued tx while a lost create is resolved or owes its answer; nonce stream \
+                 ambiguous, stopping",
+            );
+            self.raise_nonce_alarm();
+        }
+        (pending, window || settles_owed)
+    }
+
+    /// Opens the lost-create window, unless one is open: one resolution at a time per client.
+    pub(crate) fn open_lost_window(&self) -> Option<LostWindow> {
+        let _queue = self.pending_sendtx.lock();
+        self.lost_window
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        self.window_accepted.store(i64::MIN, Ordering::Release);
+        Some(LostWindow {
+            dispatch: self.clone(),
+            gate: None,
+            finished: false,
+            resolved: false,
+        })
+    }
+
+    /// The venue accepted `nonce`. The one door for this update (an answer, a transaction
+    /// update): in the lost-create window its resolver alone writes the allocator, so this only
+    /// raises the window's floor.
+    pub(crate) fn nonce_accepted(&self, account_index: i64, api_key_index: u8, nonce: i64) {
+        let _queue = self.pending_sendtx.lock();
+        self.record_accepted(account_index, api_key_index, nonce);
+    }
+
+    /// [`Self::nonce_accepted`], under the `pending_sendtx` lock the caller holds.
+    fn record_accepted(&self, account_index: i64, api_key_index: u8, nonce: i64) {
+        if self.lost_window_open() {
+            self.window_accepted.fetch_max(nonce, Ordering::AcqRel);
+        } else {
+            let _ = self
+                .nonce_manager
+                .ack_success(account_index, api_key_index, nonce);
+        }
+    }
+
+    /// `nonce` was not used (a refusal, a local failure): free it if it is still the latest
+    /// allocation owned by `allocation_id`. The one door for this update; in the lost-create
+    /// window nothing is freed (the resolver sets the allocator from the venue when it ends).
+    /// Returns whether it was freed.
+    pub(crate) fn nonce_unused(
+        &self,
+        account_index: i64,
+        api_key_index: u8,
+        nonce: i64,
+        allocation_id: u64,
+    ) -> bool {
+        let _queue = self.pending_sendtx.lock();
+        !self.lost_window_open()
+            && matches!(
+                self.nonce_manager.ack_failure_if_owned(
+                    account_index,
+                    api_key_index,
+                    nonce,
+                    allocation_id,
+                ),
+                Ok(true)
+            )
+    }
+
+    /// Drop owed-answer latches owned by a disconnected connection epoch.
+    pub(crate) fn clear_answer_owed_before(&self, connection_epoch: u64) {
+        self.answer_owed
+            .lock()
+            .retain(|(epoch, _)| *epoch >= connection_epoch);
+    }
+
+    /// A lost create is being resolved: the resolver alone signs on the nonce stream.
+    pub(crate) fn lost_window_open(&self) -> bool {
+        self.lost_window.load(Ordering::Acquire)
+    }
+
+    /// Whether `tx_hash` is still queued on its connection (no answer has named it).
+    pub(crate) fn sendtx_pending(&self, connection_epoch: u64, tx_hash: &str) -> bool {
+        pending_position_by_hash(&self.pending_sendtx.lock(), connection_epoch, tx_hash).is_some()
+    }
+
+    /// Whether a tx is still queued with no answer that a `21104` resync from the venue's
+    /// `nextNonce` could sign again: one on `refused`'s key at a lower nonce, outside its batch.
+    /// For an unattributed refusal (`None`) its nonce is unknown, so any queued tx.
+    pub(crate) fn older_sendtx_unanswered(&self, refused: Option<&PendingSendTx>) -> bool {
+        self.pending_sendtx.lock().iter().any(|pending| {
+            refused.is_none_or(|refused| {
+                pending.api_key_index == refused.api_key_index
+                    && pending.nonce < refused.nonce
+                    && (refused.batch_id.is_none() || pending.batch_id != refused.batch_id)
+            })
+        })
+    }
+
+    /// Queued transactions on `api_key_index`'s nonce stream, other than `except`.
+    pub(crate) fn sendtx_pending_except(
+        &self,
+        connection_epoch: u64,
+        api_key_index: u8,
+        except: &[&str],
+    ) -> usize {
+        self.pending_sendtx
+            .lock()
+            .iter()
+            .filter(|pending| {
+                pending.connection_epoch == connection_epoch
+                    && pending.api_key_index == api_key_index
+                    && !except
+                        .iter()
+                        .any(|hash| tx_hash_matches(&pending.tx_hash, hash))
+            })
+            .count()
+    }
+
+    /// Where the nonce stream is reported (the client's system event sender, if any).
+    pub(crate) fn arm_nonce_alarm(
+        &self,
+        sender: Option<EventSender<SystemEvent>>,
+        client_id: ClientId,
+        venue: Venue,
+    ) {
+        *self.nonce_alarm.sender.lock() = sender.map(|sender| (sender, client_id, venue));
+    }
+
+    fn publish_nonce_stream(&self, state: SocketState) {
+        match &*self.nonce_alarm.sender.lock() {
+            Some((sender, client_id, venue)) => {
+                let change = SocketStateChange::new(
+                    client_id.clone(),
+                    Some(venue.clone()),
+                    ustr::Ustr::from(NONCE_STREAM_ENDPOINT),
+                    state,
+                );
+                if let Err(e) = sender.send(SystemEvent::SocketState(change)) {
+                    log::error!("Failed to publish the Lighter nonce stream {state:?}: {e}");
+                }
+            }
+            None => log::error!("Lighter nonce stream {state:?} has no system event sender"),
+        }
+    }
+
+    /// Whether an answer in the lost-create window was left unattributed (see [`NonceAlarm`]).
+    pub(crate) fn nonce_stream_ambiguous(&self) -> bool {
+        self.nonce_alarm.raised.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn raise_nonce_alarm(&self) {
+        if self.nonce_alarm.raised.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.publish_nonce_stream(SocketState::Disconnected);
     }
 
     pub(crate) fn release_pending_nonce(&self, api_key_index: u8, nonce: i64, tx_hash: &str) {
@@ -2187,7 +2554,7 @@ impl WsDispatchState {
         let _guard = self.create_registry.lock();
         self.order_identities
             .get(cloid)
-            .is_some_and(|identity| identity.confirm_submission(client_order_index, nonce))
+            .is_some_and(|identity| identity.confirm_submission(cloid, client_order_index, nonce))
     }
 
     pub(crate) fn observe_create_submission(
@@ -2207,7 +2574,7 @@ impl WsDispatchState {
             return false;
         };
 
-        if !identity.confirm_submission(client_order_index, nonce)
+        if !identity.confirm_submission(cloid, client_order_index, nonce)
             || !identity.bind_venue_order_id(venue_order_id)
         {
             return false;
@@ -3206,6 +3573,45 @@ fn update_position_reports(
     removed
 }
 
+/// How a sendTx answer names its transaction.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SendTxAnswer<'a> {
+    /// The echoed transaction hash: exact attribution.
+    Hash(&'a str),
+    /// No hash: only a sole pending transaction on the connection matches (submitted at or
+    /// after `not_before_ns`, when given).
+    Hashless { not_before_ns: Option<u64> },
+}
+
+fn pending_position_by_hash(
+    queue: &VecDeque<PendingSendTx>,
+    connection_epoch: u64,
+    tx_hash: &str,
+) -> Option<usize> {
+    queue.iter().position(|pending| {
+        pending.connection_epoch == connection_epoch && tx_hash_matches(&pending.tx_hash, tx_hash)
+    })
+}
+
+/// The sole pending transaction on the connection: hashless attribution is unsafe with two or
+/// more in flight, or for a batch.
+fn sole_pending_position(
+    queue: &VecDeque<PendingSendTx>,
+    connection_epoch: u64,
+    not_before_ns: Option<u64>,
+) -> Option<usize> {
+    let mut matches = queue
+        .iter()
+        .enumerate()
+        .filter(|(_, pending)| pending.connection_epoch == connection_epoch);
+    let (position, pending) = matches.next()?;
+    let fresh = not_before_ns.is_none_or(|cutoff| pending.submitted_at.as_u64() >= cutoff);
+    if pending.batch_id.is_some() || matches.next().is_some() || !fresh {
+        return None;
+    }
+    Some(position)
+}
+
 pub(crate) fn tx_hash_matches(left: &str, right: &str) -> bool {
     let left = left
         .strip_prefix("0x")
@@ -3368,6 +3774,43 @@ impl OrderReportLookup {
         client_order_id: Option<&ClientOrderId>,
         venue_order_id: Option<&VenueOrderId>,
     ) -> anyhow::Result<Self> {
+        Self::new_inner(
+            registry,
+            dispatch,
+            instrument_id,
+            client_order_id,
+            venue_order_id,
+            true,
+        )
+    }
+
+    /// Same lookup for a resolved lost create: the create is the one the window is settling,
+    /// so the unanswered-IOC deferral must not reject the lookup that resolves it.
+    pub(crate) fn new_for_lost_resolution(
+        registry: &Arc<MarketRegistry>,
+        dispatch: &WsDispatchState,
+        instrument_id: Option<InstrumentId>,
+        client_order_id: Option<&ClientOrderId>,
+        venue_order_id: Option<&VenueOrderId>,
+    ) -> anyhow::Result<Self> {
+        Self::new_inner(
+            registry,
+            dispatch,
+            instrument_id,
+            client_order_id,
+            venue_order_id,
+            false,
+        )
+    }
+
+    fn new_inner(
+        registry: &Arc<MarketRegistry>,
+        dispatch: &WsDispatchState,
+        instrument_id: Option<InstrumentId>,
+        client_order_id: Option<&ClientOrderId>,
+        venue_order_id: Option<&VenueOrderId>,
+        defer_unanswered_ioc: bool,
+    ) -> anyhow::Result<Self> {
         let instrument_id = instrument_id.ok_or_else(|| {
             anyhow::anyhow!(
                 "Lighter order lookup requires an instrument_id (per-market REST query)"
@@ -3395,7 +3838,8 @@ impl OrderReportLookup {
             });
 
         // Check the queue first so a concurrent acknowledgement cannot hide the guard
-        if target_venue_index.is_none()
+        if defer_unanswered_ioc
+            && target_venue_index.is_none()
             && let Some(cloid) = client_order_id
             && (dispatch
                 .pending_sendtx
@@ -4042,6 +4486,9 @@ mod tests {
                 .into_iter()
                 .partition(|pending| pending.connection_epoch == connection_epoch);
             *queue = retained;
+            self.answer_owed
+                .lock()
+                .retain(|(epoch, _)| *epoch != connection_epoch);
             drained.into()
         }
 
@@ -6489,4 +6936,203 @@ mod tests {
         );
         assert_eq!(state.pending_modify_nonce(&id), Some((1, 40)));
     }
+    fn queued_tx(state: &WsDispatchState, nonce: i64, hash: &str) {
+        state.enqueue_pending_sendtx(PendingSendTx {
+            batch_id: None,
+            connection_epoch: 1,
+            kind: PendingSendTxKind::Other,
+            submitted_at: UnixNanos::default(),
+            nonce,
+            nonce_hold_until: Some(i64::MAX),
+            nonce_allocation_id: 0,
+            api_key_index: 3,
+            tx_hash: hash.to_string(),
+        });
+    }
+
+    const HASHLESS: SendTxAnswer<'static> = SendTxAnswer::Hashless {
+        not_before_ns: None,
+    };
+
+    /// Outside the lost-create window answers attribute as in stock operation.
+    #[rstest]
+    fn outside_the_window_answers_attribute_as_stock() {
+        let state = WsDispatchState::new();
+        queued_tx(&state, 100, "a");
+        let (pending, window) = state.settle_pending_sendtx(1, HASHLESS, None);
+        assert_eq!(pending.map(|p| p.tx_hash), Some("a".to_string()));
+        assert!(!window);
+        assert!(
+            state
+                .settle_pending_sendtx(1, SendTxAnswer::Hash("ff"), None)
+                .0
+                .is_none()
+        );
+        assert!(!state.nonce_stream_ambiguous());
+    }
+
+    /// In the window an answer must name a queued tx by hash: a hashless one, even with one tx
+    /// queued, or one naming no queued tx raises the nonce alarm and settles nothing.
+    #[rstest]
+    #[case::hashless(HASHLESS)]
+    #[case::unknown_hash(SendTxAnswer::Hash("ff"))]
+    fn in_the_window_an_unattributed_answer_raises_the_alarm(#[case] answer: SendTxAnswer<'_>) {
+        let state = WsDispatchState::new();
+        queued_tx(&state, 100, "a");
+        let window = state.open_lost_window().expect("no window open");
+        assert!(state.open_lost_window().is_none(), "one window at a time");
+        let (pending, in_window) = state.settle_pending_sendtx(1, answer, None);
+        assert!(pending.is_none() && in_window);
+        assert!(state.nonce_stream_ambiguous());
+        assert_eq!(state.pending_sendtx_len(), 1, "the queued tx keeps its identity");
+        drop(window);
+        assert!(!state.lost_window_open());
+    }
+
+    /// A lost create resolved without its own answer: until that answer arrives by hash, no
+    /// hashless answer on its connection is attributed (the alarm); its late hashed answer settles
+    /// the debt and leaves the stream alone. Another connection is unaffected.
+    #[rstest]
+    fn a_lost_create_owing_its_answer_latches_hashless_answers() {
+        let state = WsDispatchState::new();
+        state.nonce_manager.refresh(7, 3, 100);
+        queued_tx(&state, 100, "aa");
+        let mut window = state.open_lost_window().unwrap();
+        let (next, removed) = window.finish(7, 3, 101, Some(100), Some((1, "aa"))).unwrap();
+        assert_eq!((next, removed.map(|p| p.nonce)), (101, Some(100)));
+        window.resolved();
+        drop(window);
+        assert!(!state.lost_window_open());
+        queued_tx(&state, 101, "bb");
+        let (pending, frozen) = state.settle_pending_sendtx(2, HASHLESS, None);
+        assert!(pending.is_none() && !frozen && !state.nonce_stream_ambiguous());
+        let (pending, frozen) = state.settle_pending_sendtx(1, SendTxAnswer::Hash("0xAA"), None);
+        assert!(pending.is_none() && frozen && !state.nonce_stream_ambiguous());
+        let (pending, _) = state.settle_pending_sendtx(1, HASHLESS, None);
+        assert_eq!(pending.map(|p| p.nonce), Some(101), "debt settled: stock attribution");
+
+        queued_tx(&state, 102, "cc");
+        let mut window = state.open_lost_window().unwrap();
+        window.finish(7, 3, 103, Some(102), Some((1, "cc"))).unwrap();
+        window.resolved();
+        drop(window);
+        queued_tx(&state, 103, "dd");
+        let (pending, _) = state.settle_pending_sendtx(1, HASHLESS, None);
+        assert!(pending.is_none(), "never attributed to the next tx");
+        assert!(state.nonce_stream_ambiguous());
+        assert_eq!(state.pending_sendtx_len(), 1);
+    }
+
+    /// In the window an accepted nonce only raises the floor and nothing is freed; the resolver
+    /// sets the allocator once, from the venue and that floor. Dropped unfinished, the claim
+    /// raises the alarm and closes the window.
+    #[rstest]
+    fn in_the_window_the_resolver_alone_writes_the_allocator() {
+        let state = WsDispatchState::new();
+        state.nonce_manager.refresh(7, 3, 100);
+        let mut window = state.open_lost_window().unwrap();
+        state.nonce_accepted(7, 3, 104);
+        assert!(!state.nonce_unused(7, 3, 99, 0));
+        assert_eq!(
+            state.nonce_manager.baseline(7, 3),
+            Some(99),
+            "untouched in the window"
+        );
+        assert_eq!(window.finish(7, 3, 101, None, None).unwrap().0, 105);
+        assert_eq!(state.nonce_manager.next_nonce(7, 3).unwrap(), 105);
+        window.resolved();
+        drop(window);
+        assert!(!state.nonce_stream_ambiguous());
+
+        let unfinished = state.open_lost_window().unwrap();
+        drop(unfinished);
+        assert!(!state.lost_window_open() && state.nonce_stream_ambiguous());
+    }
+
+    /// An accepted answer records its nonce in the same call that takes its tx off the queue: a
+    /// resolver that sees the tx answered right after, and a venue `nextNonce` that lags, never
+    /// resumes the stream at that nonce.
+    #[rstest]
+    fn an_accepted_answer_records_its_nonce_with_its_settlement() {
+        let state = WsDispatchState::new();
+        state.nonce_manager.refresh(7, 3, 100);
+        queued_tx(&state, 100, "aa");
+        let mut window = state.open_lost_window().unwrap();
+        let (pending, in_window) =
+            state.settle_pending_sendtx(1, SendTxAnswer::Hash("0xAA"), Some(7));
+        assert!(pending.is_some() && in_window);
+        // The resolver runs here: the tx is answered, and REST still says 100.
+        assert!(!state.sendtx_pending(1, "aa"));
+        let (next, _) = window.finish(7, 3, 100, None, None).unwrap();
+        assert_eq!(next, 101, "the accepted nonce 100 would be signed again");
+    }
+
+    /// A `21104` resync from `nextNonce` must not run while an older tx on the key may still
+    /// apply: only another key, a newer nonce or the refused tx's own batch do not count.
+    #[rstest]
+    fn a_resync_waits_for_no_older_unanswered_tx() {
+        let state = WsDispatchState::new();
+        let refused = |nonce: i64, batch: Option<&str>| PendingSendTx {
+            batch_id: batch.map(str::to_string),
+            connection_epoch: 1,
+            kind: PendingSendTxKind::Other,
+            submitted_at: UnixNanos::default(),
+            nonce,
+            nonce_hold_until: Some(i64::MAX),
+            nonce_allocation_id: 0,
+            api_key_index: 3,
+            tx_hash: "zz".to_string(),
+        };
+        assert!(!state.older_sendtx_unanswered(None));
+        queued_tx(&state, 101, "bb");
+        assert!(state.older_sendtx_unanswered(None), "unattributed: any queued tx");
+        assert!(state.older_sendtx_unanswered(Some(&refused(102, None))));
+        assert!(!state.older_sendtx_unanswered(Some(&refused(100, None))));
+        let mut other_key = refused(102, None);
+        other_key.api_key_index = 4;
+        assert!(!state.older_sendtx_unanswered(Some(&other_key)));
+        state.pending_sendtx.lock()[0].batch_id = Some("b".to_string());
+        assert!(!state.older_sendtx_unanswered(Some(&refused(102, Some("b")))));
+        assert!(state.older_sendtx_unanswered(Some(&refused(102, Some("c")))));
+    }
+
+    /// A finished window reports `Connected` only once its outcome is marked dispatched; dropped
+    /// before that (the outcome's events failed), the alarm, and a later window stays open.
+    #[rstest]
+    fn a_finished_window_reports_resolved_only_once_dispatched() {
+        let state = WsDispatchState::new();
+        state.nonce_manager.refresh(7, 3, 100);
+        let mut window = state.open_lost_window().unwrap();
+        window.finish(7, 3, 100, None, None).unwrap();
+        let next = state.open_lost_window().expect("the finished window closed");
+        drop(window);
+        assert!(state.nonce_stream_ambiguous(), "not dispatched: the alarm");
+        assert!(state.lost_window_open(), "the later window is not closed by the old claim");
+        drop(next);
+
+        let state = WsDispatchState::new();
+        state.nonce_manager.refresh(7, 3, 100);
+        let mut window = state.open_lost_window().unwrap();
+        window.finish(7, 3, 100, None, None).unwrap();
+        window.resolved();
+        drop(window);
+        assert!(!state.nonce_stream_ambiguous());
+    }
+
+    /// In the window an exact hash match settles its own tx and raises no alarm.
+    #[rstest]
+    fn in_the_window_a_hash_match_settles_its_tx() {
+        let state = WsDispatchState::new();
+        queued_tx(&state, 100, "aa");
+        queued_tx(&state, 101, "bb");
+        let _window = state.open_lost_window().unwrap();
+        assert_eq!(state.sendtx_pending_except(1, 3, &["AA"]), 1);
+        let (pending, in_window) =
+            state.settle_pending_sendtx(1, SendTxAnswer::Hash("0xBB"), None);
+        assert_eq!(pending.map(|p| p.nonce), Some(101));
+        assert!(in_window && !state.nonce_stream_ambiguous());
+        assert!(state.sendtx_pending(1, "aa") && !state.sendtx_pending(1, "bb"));
+        assert_eq!(state.sendtx_pending_except(1, 3, &["aa"]), 0);
+    }
+
 }

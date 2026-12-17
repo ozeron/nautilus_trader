@@ -45,7 +45,7 @@ use nautilus_common::live::get_runtime;
 use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
     enums::{LogColor, LogLevel},
-    live::runner::{get_exec_event_sender, try_get_exec_event_sender},
+    live::runner::{get_exec_event_sender, try_get_exec_event_sender, try_get_system_event_sender},
     log_debug,
     messages::{
         ExecutionReport,
@@ -151,10 +151,11 @@ use crate::{
         LighterWsError, USER_STREAMS_ENDPOINT,
         client::{LighterWebSocketClient, RetainedTaskSlot, TaskRetentionGuard},
         dispatch::{
-            DeferredOrderEvents, LIGHTER_INSTRUMENT_CACHE, MAX_RECONCILIATION_PAGES,
+            DeferredOrderEvents, LIGHTER_INSTRUMENT_CACHE, MAX_RECONCILIATION_PAGES, LostWindow,
             ObservedChildFill, OrderIdentity, OrderReportLookup, OrderShapeSnapshot,
-            PendingOrderAction, PendingSendTx, PendingSendTxKind, PendingTerminal, SignedCreate,
-            TradeDedupSource, WsDispatchState, cache_instruments_for_reports, collect_order,
+            PendingOrderAction, PendingSendTx, PendingSendTxKind, PendingTerminal, SendTxAnswer,
+            SignedCreate, TradeDedupSource, WsDispatchState, cache_instruments_for_reports,
+            collect_order,
             collect_order_while_pending, derive_market_order_price_ticks, evict_terminal_mappings,
             fills_for_order, lookup_create_order_status_report, nautilus_to_lighter_order_type,
             nautilus_to_lighter_tif, order_expiry_for, parse_http_order_to_report, price_to_ticks,
@@ -369,6 +370,12 @@ impl LighterExecutionClient {
         }
 
         let pending_tasks = TaskGroup::new();
+        let dispatch = WsDispatchState::new();
+        dispatch.arm_nonce_alarm(
+            try_get_system_event_sender(),
+            core.client_id.clone(),
+            core.venue.clone(),
+        );
 
         Ok(Self {
             core,
@@ -397,7 +404,7 @@ impl LighterExecutionClient {
             scheduled_cancel_handle: TaskSlot::new(),
             scheduled_cancel_notify: Arc::new(tokio::sync::Notify::new()),
             shutdown_errors: Vec::new(),
-            dispatch: WsDispatchState::new(),
+            dispatch,
             nonce_recovery_inflight: Arc::new(AtomicBool::new(false)),
             auth_refresh_notify: Arc::new(tokio::sync::Notify::new()),
         })
@@ -1076,7 +1083,7 @@ impl LighterExecutionClient {
             }
         };
 
-        let _ = self.dispatch.nonce_manager.ack_success(
+        self.dispatch.nonce_accepted(
             credential.account_index(),
             approval.api_key_index,
             approval.nonce,
@@ -1495,6 +1502,7 @@ impl LighterExecutionClient {
                                 // return stale data.
 
                                 let refresh_guard = nonce_submission_gate.write().await;
+                                dispatch.clear_answer_owed_before(connection_epoch);
                                 let disconnected_epoch = connection_epoch.saturating_sub(1);
                                 let stale: Vec<_> = dispatch.pending_sendtx.lock().iter()
                                     .filter(|pending| pending.connection_epoch == disconnected_epoch)
@@ -1803,6 +1811,7 @@ impl LighterExecutionClient {
     }
 
     fn build_tx_context(&self, credential: &Credential) -> anyhow::Result<ReservedTxContext> {
+        refuse_in_lost_window(&self.dispatch)?;
         let connection_epoch = self.ws_client.connection_epoch();
         anyhow::ensure!(
             self.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
@@ -1839,7 +1848,7 @@ impl LighterExecutionClient {
         let now_ns = self.clock.get_time_ns().as_u64() as i64;
         let expired_at = (now_ns / 1_000_000).saturating_add(DEFAULT_TX_EXPIRY_MS);
         let send_reservation =
-            send_reservation.with_nonce_ownership(nonce_guard, connection_epoch, expired_at);
+            send_reservation.with_nonce_ownership(Some(nonce_guard), connection_epoch, expired_at);
 
         let context = TxContext {
             account_index: credential.account_index(),
@@ -2067,6 +2076,35 @@ impl LighterExecutionClient {
         Ok(CreateGroupPlan {
             grouping_type,
             orders: plans,
+        })
+    }
+
+    /// A create this client signed and sent that the venue has not answered, claimed for
+    /// resolution here, synchronously: the lost-create window opens now, before any venue read.
+    /// `None` when it is not such a create, or a resolution is running.
+    fn lost_create(&self, client_order_id: &ClientOrderId) -> Option<LostCreate> {
+        let order = self.core.cache().order_owned(client_order_id)?;
+        if order.status() != OrderStatus::Submitted || self.dispatch.nonce_stream_ambiguous() {
+            return None;
+        }
+        let signed = self.dispatch.order_identity(client_order_id)?.signed_create()?;
+        if !self
+            .dispatch
+            .create_submission_is_pending(client_order_id, signed.index, signed.nonce)
+            || !self.dispatch.sendtx_pending(signed.epoch, signed.hash.as_str())
+        {
+            return None;
+        }
+        let context = self
+            .fanout_dispatch_context(self.credential.as_ref()?)
+            .ok()?;
+        let window = self.dispatch.open_lost_window()?;
+        Some(LostCreate {
+            order,
+            signed,
+            context,
+            fence_timeout_secs: self.config.scheduled_cancel_timeout_secs,
+            window,
         })
     }
 
@@ -3297,11 +3335,11 @@ struct TxSendReservation {
 impl TxSendReservation {
     fn with_nonce_ownership(
         mut self,
-        nonce_guard: tokio::sync::OwnedRwLockReadGuard<()>,
+        nonce_guard: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
         connection_epoch: u64,
         expired_at: i64,
     ) -> Self {
-        self.nonce_guard = Some(nonce_guard);
+        self.nonce_guard = nonce_guard;
         self.connection_epoch = connection_epoch;
         self.expired_at = expired_at;
         self
@@ -3440,6 +3478,31 @@ impl FanoutDispatchContext {
         Ok(())
     }
 
+    /// The lost-create fence: the scheduled cancellation refresh on the nonce its resolver
+    /// reserved. Returns its hash once written; the resolver reads its outcome by that hash.
+    async fn refresh_scheduled_cancel_reserved(
+        &self,
+        reserved: ReservedTxContext,
+        timeout_secs: u64,
+    ) -> anyhow::Result<String> {
+        let deadline = self
+            .clock
+            .get_time_ms()
+            .checked_add(timeout_secs * 1_000)
+            .and_then(|deadline| i64::try_from(deadline).ok())
+            .context("scheduled cancellation deadline overflows milliseconds")?;
+        // The resolver's deadline bounds this; the write itself runs to its end.
+        self.send_cancel_all_reserved(
+            reserved,
+            LighterCancelAllTimeInForce::Scheduled,
+            deadline,
+            false,
+            self.pending_tasks.cancellation_token(),
+            false,
+        )
+        .await
+    }
+
     async fn send_cancel_all(
         &self,
         time_in_force: LighterCancelAllTimeInForce,
@@ -3447,12 +3510,33 @@ impl FanoutDispatchContext {
         require_execution: bool,
         cancellation: CancellationToken,
     ) -> anyhow::Result<String> {
+        let reserved = self.build_tx_context()?;
+        self.send_cancel_all_reserved(
+            reserved,
+            time_in_force,
+            scheduled_time_ms,
+            require_execution,
+            cancellation,
+            true,
+        )
+        .await
+    }
+
+    async fn send_cancel_all_reserved(
+        &self,
+        reserved: ReservedTxContext,
+        time_in_force: LighterCancelAllTimeInForce,
+        scheduled_time_ms: i64,
+        require_execution: bool,
+        cancellation: CancellationToken,
+        confirm: bool,
+    ) -> anyhow::Result<String> {
         let credential = &self.credential;
         let signer = credential.tx_signer()?;
         let ReservedTxContext {
             context,
             mut send_reservation,
-        } = self.build_tx_context()?;
+        } = reserved;
 
         let mut rollback_guard = TxDispatchGuard::new(
             self.dispatch.clone(),
@@ -3495,12 +3579,12 @@ impl FanoutDispatchContext {
                         biased;
                         () = cancellation.cancelled() => {
                             // Later signed commands depend on a non-tail nonce reaching the venue
-                            if matches!(dispatch.nonce_manager.ack_failure_if_owned(
+                            if dispatch.nonce_unused(
                                 context.account_index,
                                 context.api_key_index,
                                 context.nonce,
                                 send_reservation.allocation.id,
-                            ), Ok(true)) {
+                            ) {
                                 rollback_guard.disarm();
                                 return;
                             }
@@ -3529,6 +3613,15 @@ impl FanoutDispatchContext {
                     Some(&dispatched_hash),
                     connection_epoch,
                 ).await;
+                tx_write_receipt(
+                    &response,
+                    "cancel_all",
+                    "",
+                    context.nonce,
+                    context.api_key_index,
+                    &dispatched_hash,
+                    connection_epoch,
+                );
 
                 if let Err(e) = &response {
                     let failure =
@@ -3556,6 +3649,10 @@ impl FanoutDispatchContext {
         response.with_context(|| {
             format!("failed to submit Lighter account cancellation transaction {tx_hash}")
         })?;
+        if !confirm {
+            // The lost-create fence: its resolver reads the outcome by its hash.
+            return Ok(tx_hash);
+        }
 
         let confirmation = async {
             loop {
@@ -3780,6 +3877,7 @@ impl FanoutDispatchContext {
     }
 
     fn build_tx_context(&self) -> anyhow::Result<ReservedTxContext> {
+        refuse_in_lost_window(&self.dispatch)?;
         let connection_epoch = self.ws_client.connection_epoch();
         anyhow::ensure!(
             self.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
@@ -3793,14 +3891,30 @@ impl FanoutDispatchContext {
                 && self.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
             TxPreparationError::StateChanged,
         );
+        self.reserve_tx_context(Some(nonce_guard), connection_epoch, None)
+    }
 
+    /// Reserves a send turn at the allocator's next nonce. An ordinary send holds the shared
+    /// `nonce_guard` until its write, so no refresh runs in between. The lost-create fence passes
+    /// no guard (its resolver holds the gate exclusively) and its fixed nonce: the resolver alone
+    /// writes the allocator, once, when the window ends.
+    fn reserve_tx_context(
+        &self,
+        nonce_guard: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+        connection_epoch: u64,
+        fixed_nonce: Option<i64>,
+    ) -> anyhow::Result<ReservedTxContext> {
+        let account_index = self.credential.account_index();
+        let api_key_index = self.credential.api_key_index();
         let send_reservation = match self.tx_send_sequencer.reserve(
-            self.credential.account_index(),
-            self.credential.api_key_index(),
+            account_index,
+            api_key_index,
             || {
-                self.dispatch.nonce_manager.allocate(
-                    self.credential.account_index(),
-                    self.credential.api_key_index(),
+                fixed_nonce.map_or_else(
+                    || self.dispatch.nonce_manager.allocate(account_index, api_key_index),
+                    // Allocation id 0 is never issued by the allocator: the fence never rolls
+                    // back a nonce, its resolver sets the allocator once when the window ends.
+                    |nonce| Ok(NonceAllocation { nonce, id: 0 }),
                 )
             },
         ) {
@@ -3822,8 +3936,8 @@ impl FanoutDispatchContext {
 
         Ok(ReservedTxContext {
             context: TxContext {
-                account_index: self.credential.account_index(),
-                api_key_index: self.credential.api_key_index(),
+                account_index,
+                api_key_index,
                 nonce,
                 expired_at,
             },
@@ -3891,8 +4005,18 @@ impl FanoutDispatchContext {
             serde_json::value::RawValue::from_string(TxInfoJson::create_order(&tx, &signed)?)
                 .context("failed to wrap signed Lighter tx_info JSON")?;
 
-        identity.mark_signed_create(send_reservation.connection_epoch, nonce);
+        let tx_hash = signed.tx_hash_hex();
+        identity.mark_signed_create(
+            send_reservation.connection_epoch,
+            nonce,
+            api_key_index,
+            &tx_hash,
+        );
         rollback_guard.disarm();
+        log::warn!(
+            "LIGHTER_TX stage=signed kind=create orders={cloid}:{client_order_index} key={api_key_index} nonce={nonce} hash={tx_hash} epoch={}",
+            send_reservation.connection_epoch,
+        );
 
         Ok(PreparedCreateOrder {
             order: plan.order.clone(),
@@ -3900,7 +4024,7 @@ impl FanoutDispatchContext {
             tx_info,
             nonce,
             api_key_index,
-            tx_hash: signed.tx_hash_hex(),
+            tx_hash,
             send_reservation,
         })
     }
@@ -3947,13 +4071,27 @@ impl FanoutDispatchContext {
         )?)
         .context("failed to wrap signed Lighter grouped tx_info JSON")?;
 
+        let tx_hash = signed.tx_hash_hex();
         for (identity, guard) in &mut guards {
             identity.mark_signed_create(
                 reserved.send_reservation.connection_epoch,
                 reserved.context.nonce,
+                reserved.context.api_key_index,
+                &tx_hash,
             );
             guard.disarm();
         }
+        log::warn!(
+            "LIGHTER_TX stage=signed kind=create orders={} key={} nonce={} hash={tx_hash} epoch={}",
+            orders
+                .iter()
+                .map(|(order, index)| format!("{}:{index}", order.client_order_id()))
+                .collect::<Vec<_>>()
+                .join(","),
+            reserved.context.api_key_index,
+            reserved.context.nonce,
+            reserved.send_reservation.connection_epoch,
+        );
 
         nonce_guard.disarm();
         Ok(PreparedBatchTx {
@@ -3968,7 +4106,7 @@ impl FanoutDispatchContext {
                 nonce_hold_until: Some(reserved.send_reservation.expired_at),
                 nonce_allocation_id: reserved.send_reservation.allocation.id,
                 api_key_index: reserved.context.api_key_index,
-                tx_hash: signed.tx_hash_hex(),
+                tx_hash,
             },
             send_reservation: reserved.send_reservation,
         })
@@ -4014,7 +4152,7 @@ impl FanoutDispatchContext {
             tx_hash: tx_hash.clone(),
         });
 
-        if let Err(e) = self
+        let written = self
             .ws_client
             .send_tx_on_connection(
                 LighterTxType::CreateOrder as u8,
@@ -4022,8 +4160,17 @@ impl FanoutDispatchContext {
                 Some(&tx_hash),
                 connection_epoch,
             )
-            .await
-        {
+            .await;
+        tx_write_receipt(
+            &written,
+            "create",
+            &format!("{client_order_id}:{client_order_index}"),
+            nonce,
+            api_key_index,
+            &tx_hash,
+            connection_epoch,
+        );
+        if let Err(e) = written {
             let failure = classify_lighter_ws_command_failure("submit_order", &e);
             let reason = command_failure_reason(&failure);
 
@@ -4211,6 +4358,15 @@ impl FanoutDispatchContext {
                 connection_epoch,
             )
             .await;
+        tx_write_receipt(
+            &result,
+            "cancel",
+            prepared.client_order_id.as_str(),
+            prepared.nonce,
+            prepared.api_key_index,
+            &prepared.tx_hash,
+            connection_epoch,
+        );
 
         match result {
             Ok(()) => {
@@ -4301,6 +4457,18 @@ impl FanoutDispatchContext {
             .ws_client
             .send_tx_batch_on_connection(data, connection_epoch)
             .await;
+        for prepared in &group {
+            let (kind, orders) = prepared.pending.kind.receipt_orders();
+            tx_write_receipt(
+                &result,
+                kind,
+                &orders,
+                prepared.pending.nonce,
+                prepared.pending.api_key_index,
+                &prepared.pending.tx_hash,
+                connection_epoch,
+            );
+        }
 
         match result {
             Ok(()) => {
@@ -4771,7 +4939,7 @@ impl Drop for TxDispatchGuard {
         }
 
         if let Some(allocation) = self.allocation {
-            let _ = self.dispatch.nonce_manager.ack_failure_if_owned(
+            let _ = self.dispatch.nonce_unused(
                 self.account_index,
                 self.api_key_index,
                 allocation.nonce,
@@ -4792,28 +4960,22 @@ fn handle_send_tx_ack_for_connection(
     code: i64,
     tx_hash: Option<&str>,
 ) -> Option<PendingSendTx> {
-    let popped = match tx_hash {
-        Some(hash) => {
-            let matched = dispatch.remove_pending_sendtx_by_hash(connection_epoch, hash);
-            if matched.is_none() {
-                log::warn!("Lighter sendTx ack unmatched: tx_hash={hash} code={code}");
-            }
-
-            matched
-        }
-        None => dispatch.pop_pending_sendtx_if_only(connection_epoch),
+    let answer = match tx_hash {
+        Some(hash) => SendTxAnswer::Hash(hash),
+        None => SendTxAnswer::Hashless {
+            not_before_ns: None,
+        },
     };
-
-    if let (Some(pending), Some(account_index)) = (&popped, account_index)
-        && pending.nonce_hold_until.is_some()
+    // The acceptance is recorded with the settlement, in one call (see `settle_pending_sendtx`).
+    let (popped, _) = dispatch.settle_pending_sendtx(connection_epoch, answer, account_index);
+    if popped.is_none()
+        && let Some(hash) = tx_hash
     {
-        let _ =
-            dispatch
-                .nonce_manager
-                .ack_success(account_index, pending.api_key_index, pending.nonce);
+        log::warn!("Lighter sendTx ack unmatched: tx_hash={hash} code={code}");
     }
 
     if let Some(pending) = &popped {
+        pending.receipt("acked");
         promote_cancel_submission(dispatch, pending);
     }
 
@@ -5058,7 +5220,7 @@ fn handle_account_tx(connection_epoch: u64, txs: &[LighterWsTx], context: &Acked
             continue;
         }
 
-        let _ = context.dispatch.nonce_manager.ack_success(
+        context.dispatch.nonce_accepted(
             context.credential.account_index(),
             pending.api_key_index,
             pending.nonce,
@@ -6406,10 +6568,10 @@ fn apply_create_receipt_status(
         }
         LighterTxStatus::Executed => {
             if probe.connection_epoch.is_none() {
-                let _ = dispatch.nonce_manager.sync_from_venue(
+                dispatch.nonce_accepted(
                     context.credential.account_index(),
                     probe.api_key_index,
-                    probe.nonce.saturating_add(1),
+                    probe.nonce,
                 );
             }
 
@@ -6712,18 +6874,34 @@ fn handle_send_tx_rejection_for_connection(
     let needs_nonce_resync = code == Some(LIGHTER_ERROR_CODE_INVALID_NONCE);
     let failure = venue_rejection_failure(code, message);
 
-    let pending = match tx_hash {
-        Some(hash) => dispatch.remove_pending_sendtx_by_hash(connection_epoch, hash),
-        None => match source {
-            SendTxRejectionSource::Ack => dispatch.pop_pending_sendtx_if_only(connection_epoch),
-            SendTxRejectionSource::BareError => dispatch.pop_pending_sendtx_if_only_within(
-                connection_epoch,
-                now,
-                SENDTX_BARE_ERROR_WINDOW_MS,
-            ),
+    let answer = match tx_hash {
+        Some(hash) => SendTxAnswer::Hash(hash),
+        None => SendTxAnswer::Hashless {
+            not_before_ns: match source {
+                SendTxRejectionSource::Ack => None,
+                SendTxRejectionSource::BareError => Some(
+                    now.as_u64()
+                        .saturating_sub(SENDTX_BARE_ERROR_WINDOW_MS * 1_000_000),
+                ),
+            },
         },
     };
-
+    let (pending, frozen) = dispatch.settle_pending_sendtx(connection_epoch, answer, None);
+    // In the lost-create window its resolver owns the nonce stream and sets it when it ends, and a
+    // resolved lost create's late answer changes nothing; an ambiguous stream is never resynced
+    // (the alarm stops the session).
+    let mut needs_nonce_resync =
+        needs_nonce_resync && !frozen && !dispatch.nonce_stream_ambiguous();
+    // A resync reads the venue's `nextNonce`, which stops at the oldest unapplied tx: with an
+    // older tx still unanswered it would sign that tx's nonce again while it may still land.
+    if needs_nonce_resync && dispatch.older_sendtx_unanswered(pending.as_ref()) {
+        log::error!(
+            "Lighter 21104 refusal (tx_hash={tx_hash:?}) with an older tx still unanswered: a \
+             resync could reissue its nonce; nonce stream ambiguous, stopping",
+        );
+        dispatch.raise_nonce_alarm();
+        needs_nonce_resync = false;
+    }
     let Some(pending) = pending else {
         log::warn!(
             "Lighter sendTx rejection unattributed (source={source:?} code={code:?}): {message:?}",
@@ -6754,6 +6932,7 @@ fn reject_pending_sendtx(
     due_post_only: bool,
 ) {
     let reason = command_failure_reason(failure);
+    pending.receipt("failed");
     log::warn!(
         "{reason}, nonce={} api_key_index={}",
         pending.nonce,
@@ -6761,7 +6940,7 @@ fn reject_pending_sendtx(
     );
 
     if let Some(account_index) = account_index {
-        let _ = dispatch.nonce_manager.ack_failure_if_owned(
+        let _ = dispatch.nonce_unused(
             account_index,
             pending.api_key_index,
             pending.nonce,
@@ -6934,7 +7113,7 @@ fn rollback_tx_dispatch(
     credential: &Credential,
     allocation: NonceAllocation,
 ) {
-    let _ = dispatch.nonce_manager.ack_failure_if_owned(
+    let _ = dispatch.nonce_unused(
         credential.account_index(),
         credential.api_key_index(),
         allocation.nonce,
@@ -7780,10 +7959,11 @@ impl ExecutionClient for LighterExecutionClient {
 
         let _ = order_shape_pending(&self.core, &self.dispatch, &cmd.client_order_id);
         let child_context = self.child_probe_context();
+        let lost = self.lost_create(&cmd.client_order_id);
         self.spawn_task("query_order", async move {
             verify_key.await?;
             client
-                .query_order(&cmd, &emitter, child_context.as_ref())
+                .query_order(&cmd, &emitter, child_context.as_ref(), lost)
                 .await
         });
 
@@ -8829,7 +9009,14 @@ impl LighterReportClient {
         cmd: &QueryOrder,
         emitter: &ExecutionEventEmitter,
         child_context: Option<&AckedOrderProbeContext>,
+        lost: Option<LostCreate>,
     ) -> anyhow::Result<()> {
+        if let Some(lost) = lost {
+            return self
+                .query_lost_create(cmd, lost, emitter, child_context)
+                .await;
+        }
+
         if let Some(context) = child_context
             && let Some(probe) = AckedOrderProbe::for_query(cmd, &self.dispatch)
         {
@@ -8858,6 +9045,91 @@ impl LighterReportClient {
 
         self.publish_queried_order(cmd, &order, &lookup, credential, emitter, child_context)
             .await
+    }
+
+    /// Resolve a create the venue never answered in the quiescent window it claimed, then
+    /// dispatch its outcome. Dropping the claim before `window.resolved()` raises the nonce
+    /// alarm: every ambiguous end fails closed.
+    async fn query_lost_create(
+        &self,
+        cmd: &QueryOrder,
+        mut lost: LostCreate,
+        emitter: &ExecutionEventEmitter,
+        child_context: Option<&AckedOrderProbeContext>,
+    ) -> anyhow::Result<()> {
+        let credential = self
+            .credential
+            .as_ref()
+            .context("Lighter query_order requires credentials")?;
+        let lookup = OrderReportLookup::new_for_lost_resolution(
+            &self.registry,
+            &self.dispatch,
+            Some(cmd.instrument_id),
+            Some(&cmd.client_order_id),
+            cmd.venue_order_id.as_ref(),
+        )?;
+        let resolved = tokio::time::timeout(
+            LOST_CREATE_RESOLVE_TIMEOUT,
+            resolve_lost_create(&mut lost, &lookup),
+        )
+        .await;
+        let signed = lost.signed;
+        match resolved {
+            Ok(Some(LostCreateOutcome::Landed(listed))) => {
+                let _ = self.dispatch.confirm_create_submission(
+                    &cmd.client_order_id,
+                    signed.index,
+                    signed.nonce,
+                );
+                if let Some(order) = listed {
+                    self.publish_queried_order(
+                        cmd,
+                        &order,
+                        &lookup,
+                        credential,
+                        emitter,
+                        child_context,
+                    )
+                    .await?;
+                } else {
+                    log::warn!(
+                        "Lighter create {} executed; its order is not listed yet, the account stream reports it",
+                        cmd.client_order_id,
+                    );
+                    dispatch_query_order_report(None, cmd, &self.dispatch, emitter);
+                }
+                lost.window.resolved();
+                Ok(())
+            }
+            Ok(Some(LostCreateOutcome::Rejected(reason))) => {
+                log::warn!("{reason} ({})", cmd.client_order_id);
+                reject_create_order(
+                    &self.dispatch,
+                    emitter,
+                    &lost.order,
+                    signed.index,
+                    signed.nonce,
+                    &reason,
+                    self.clock.get_time_ns(),
+                    false,
+                    None,
+                );
+                lost.window.resolved();
+                Ok(())
+            }
+            Ok(Some(LostCreateOutcome::Answered)) => {
+                dispatch_query_order_report(None, cmd, &self.dispatch, emitter);
+                lost.window.resolved();
+                Ok(())
+            }
+            Ok(None) | Err(_) => {
+                log::error!(
+                    "Lighter create {} unresolved within {LOST_CREATE_RESOLVE_TIMEOUT:?}: nonce alarm",
+                    cmd.client_order_id,
+                );
+                Ok(()) // the claim drops unfinished: the alarm
+            }
+        }
     }
 
     async fn publish_queried_order(
@@ -9609,6 +9881,385 @@ fn execution_instruments_pending(
     }
 
     pending
+}
+
+/// The `written` (or `failed`) receipt of one transaction write to the venue socket.
+fn tx_write_receipt<E: std::fmt::Debug>(
+    result: &Result<(), E>,
+    kind: &str,
+    orders: &str,
+    nonce: i64,
+    api_key_index: u8,
+    tx_hash: &str,
+    connection_epoch: u64,
+) {
+    match result {
+        Ok(()) => log::warn!(
+            "LIGHTER_TX stage=written kind={kind} orders={orders} key={api_key_index} nonce={nonce} hash={tx_hash} epoch={connection_epoch}",
+        ),
+        Err(e) => log::warn!(
+            "LIGHTER_TX stage=failed kind={kind} orders={orders} key={api_key_index} nonce={nonce} hash={tx_hash} epoch={connection_epoch} write_error={e:?}",
+        ),
+    }
+}
+
+/// Bounds one lost-create claim as a whole: the first order lookup, the gate, the drain, the
+/// venue reads and the fence.
+const LOST_CREATE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Interval between venue reads while resolving.
+const LOST_CREATE_POLL: Duration = Duration::from_millis(250);
+
+/// Reason prefix of the rejection of a create the venue proved can never execute.
+pub(crate) const LIGHTER_CREATE_LOST: &str = "LIGHTER_CREATE_LOST";
+
+/// Reason prefix of a command refused locally while a lost create is resolved.
+pub(crate) const LIGHTER_LOST_CREATE_WINDOW: &str = "LIGHTER_LOST_CREATE_WINDOW";
+
+/// While a lost create is resolved its resolver alone signs on the nonce stream.
+fn refuse_in_lost_window(dispatch: &WsDispatchState) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !dispatch.lost_window_open(),
+        "{LIGHTER_LOST_CREATE_WINDOW}: a lost create is being resolved; no command signs until \
+         it ends",
+    );
+    Ok(())
+}
+
+/// A signed create with no venue answer, claimed for resolution: the order, its signed nonce,
+/// what the fence needs, and the claim on the lost-create window (see [`LostWindow`]).
+struct LostCreate {
+    order: OrderAny,
+    signed: SignedCreate,
+    context: FanoutDispatchContext,
+    fence_timeout_secs: Option<u64>,
+    window: LostWindow,
+}
+
+impl LostCreate {
+    /// Revalidates the claim after an await: the alarm is down and the create's connection lives.
+    fn check(&self) -> Result<(), &'static str> {
+        if self.context.dispatch.nonce_stream_ambiguous() {
+            return Err("the nonce stream is ambiguous");
+        }
+        if self.context.ws_client.connection_epoch() != self.signed.epoch {
+            return Err("its connection ended");
+        }
+        Ok(())
+    }
+
+    fn create_pending(&self) -> bool {
+        self.context
+            .dispatch
+            .sendtx_pending(self.signed.epoch, self.signed.hash.as_str())
+    }
+}
+
+enum LostCreateOutcome {
+    /// The create's own transaction executed: its order, once the venue lists it.
+    Landed(Option<LighterOrder>),
+    /// Proof the create never executes: its own transaction failed, or our fence executed at
+    /// its nonce.
+    Rejected(String),
+    /// The create's own answer (by its hash) arrived meanwhile: the stock path settled it.
+    Answered,
+}
+
+/// Our fence at the lost create's nonce.
+enum Fence {
+    /// Not sent: the venue's next nonce has not been the create's.
+    None,
+    /// Sent with this transaction hash.
+    Sent(String),
+    /// Its write failed: only the create's own transaction can resolve it now.
+    Failed,
+}
+
+/// Resolves a claimed lost create in the quiescent window it owns. `None`: unresolved, and the
+/// claim, dropped unfinished, raises the nonce alarm. The caller bounds the whole claim.
+///
+/// 1. Freeze. The claim opened the window synchronously. After the first order lookup the
+///    resolver takes the nonce gate exclusively, in the claim, to the end. No other command
+///    signs on the key (each is refused `LIGHTER_LOST_CREATE_WINDOW`), no refresh or resync runs
+///    (one already holding the gate finishes first), answers only record what they settle
+///    (an accepted nonce raises the window's floor; nothing is freed), and every answer must name
+///    a queued transaction by hash, else the nonce alarm.
+/// 2. Drain. Every other transaction in flight on the key gets its answer, by hash.
+/// 3. Decide, only from transactions this client signed, each read by its own hash:
+///    - the create's own: executed, its order is reported; failed, it is rejected;
+///    - while the venue's `nextNonce` is the create's `N`: a fence at `N`, the account's
+///      scheduled cancel-all refresh (always valid and inert), the only transaction in flight.
+///      Executed at `N`: the create can never execute and is rejected.
+/// 4. Finish. The allocator is set once, from the venue's `nextNonce` and the floor of every
+///    nonce the venue accepted; the window closes and the gate is released.
+///
+/// The claim is revalidated after every await.
+async fn resolve_lost_create(
+    lost: &mut LostCreate,
+    lookup: &OrderReportLookup,
+) -> Option<LostCreateOutcome> {
+    let cloid = lost.order.client_order_id();
+    let context = &lost.context;
+    let listed = collect_order(&context.http_client, &context.registry, &context.credential, lookup)
+        .await
+        .inspect_err(|e| log::warn!("Lighter create {cloid}: order lookup failed: {e:#}"))
+        .ok()
+        .flatten();
+    let gate = Arc::clone(&context.nonce_submission_gate).write_owned().await;
+    lost.window.gate = Some(gate);
+    // Listed: the create landed. It still drains and finishes like every resolution.
+    let mut decided = listed.map(|order| (LostCreateOutcome::Landed(Some(order)), false));
+    let mut fence = Fence::None;
+    loop {
+        if let Err(why) = lost.check() {
+            log::error!("Lighter create {cloid} unresolved: {why}");
+            return None;
+        }
+        match lost_create_step(lost, lookup, &mut fence, &mut decided).await {
+            Ok(Some(outcome)) => return Some(outcome),
+            Ok(None) => {}
+            Err(e) => log::warn!("Lighter create {cloid} still unresolved: {e:#}"),
+        }
+        tokio::time::sleep(LOST_CREATE_POLL).await;
+    }
+}
+
+/// One poll: `Some` once resolved and finished. `decided` holds the outcome and whether our
+/// fence executed at `N`.
+async fn lost_create_step(
+    lost: &mut LostCreate,
+    lookup: &OrderReportLookup,
+    fence: &mut Fence,
+    decided: &mut Option<(LostCreateOutcome, bool)>,
+) -> anyhow::Result<Option<LostCreateOutcome>> {
+    let context = &lost.context;
+    let dispatch = &context.dispatch;
+    let signed = lost.signed;
+    let create = signed.hash.as_str();
+    let fenced = match fence {
+        Fence::Sent(hash) => Some(hash.clone()),
+        Fence::None | Fence::Failed => None,
+    };
+    let others = dispatch.sendtx_pending_except(
+        signed.epoch,
+        signed.key,
+        &[create, fenced.as_deref().unwrap_or(create)],
+    );
+    if others > 0 {
+        log::debug!("Lighter lost create: waiting for {others} other tx in flight to answer");
+        return Ok(None);
+    }
+
+    if decided.is_none() {
+        *decided = if !lost.create_pending() {
+            Some((LostCreateOutcome::Answered, false))
+        } else if let Some(outcome) = own_create_outcome(lost, lookup).await? {
+            Some((outcome, false))
+        } else if let Some(hash) = &fenced {
+            fence_executed_at(lost, hash).await?.then(|| {
+                let reason = format!(
+                    "{LIGHTER_CREATE_LOST}: fence tx {hash} executed at nonce {}, so create tx \
+                     {create} can never execute; client index {}",
+                    signed.nonce, signed.index,
+                );
+                (LostCreateOutcome::Rejected(reason), true)
+            })
+        } else {
+            if matches!(fence, Fence::None) {
+                let next = venue_next_nonce(context).await?;
+                // Revalidate: the create's answer may have arrived during the read.
+                lost.check().map_err(anyhow::Error::msg)?;
+                if !lost.create_pending() {
+                    return Ok(None);
+                }
+                if next == signed.nonce {
+                    *fence = Fence::Failed; // one fence per resolution, even if its write fails
+                    *fence = Fence::Sent(send_fence(lost).await?);
+                } else {
+                    log::warn!(
+                        "Lighter create {}: venue nextNonce {next}, create nonce {}: no fence; \
+                         only its own transaction can resolve it",
+                        lost.order.client_order_id(),
+                        signed.nonce,
+                    );
+                }
+            }
+            None
+        };
+        lost.check().map_err(anyhow::Error::msg)?;
+    }
+    let Some((_, fence_executed)) = decided else {
+        return Ok(None);
+    };
+
+    // The fence must answer first (it lost to the create, or the create was refused), unless it
+    // executed: then its late ack is harmless.
+    if let Some(hash) = &fenced
+        && !*fence_executed
+        && dispatch.sendtx_pending(signed.epoch, hash)
+    {
+        if !fence_executed_at(lost, hash).await? {
+            return Ok(None);
+        }
+        *fence_executed = true;
+    }
+
+    let venue_next = venue_next_nonce(context).await?;
+    lost.check().map_err(anyhow::Error::msg)?;
+    let (outcome, fence_executed) = decided.take().expect("decided above");
+    // `N` is consumed unless only the create's own answer settled it (a refusal frees it; an
+    // acceptance raised the window's floor).
+    let applied = (fence_executed || !matches!(outcome, LostCreateOutcome::Answered))
+        .then_some(signed.nonce);
+    let create_entry =
+        (!matches!(outcome, LostCreateOutcome::Answered)).then_some((signed.epoch, create));
+    let Some((next, removed)) = lost.window.finish(
+        context.credential.account_index(),
+        context.credential.api_key_index(),
+        venue_next,
+        applied,
+        create_entry,
+    ) else {
+        anyhow::bail!("the nonce alarm is up");
+    };
+    if let Some(pending) = removed {
+        pending.receipt(match outcome {
+            LostCreateOutcome::Landed(_) => "landed",
+            _ => "lost",
+        });
+    }
+    log::warn!(
+        "Lighter create {} resolved; the nonce stream resumes at {next}",
+        lost.order.client_order_id(),
+    );
+    Ok(Some(outcome))
+}
+
+async fn venue_next_nonce(context: &FanoutDispatchContext) -> anyhow::Result<i64> {
+    context
+        .http_client
+        .get_next_nonce(
+            context.credential.account_index(),
+            context.credential.api_key_index(),
+        )
+        .await
+        .context("failed to read Lighter nextNonce")
+        .map(|next| next.nonce)
+}
+
+/// A transaction by its own hash; `None` while the venue does not list it (`21500`). Any other
+/// failure, a refused read included, is an error.
+async fn tx_by_hash(
+    context: &FanoutDispatchContext,
+    hash: &str,
+) -> anyhow::Result<Option<LighterTx>> {
+    match context.http_client.get_tx(hash.to_string()).await {
+        Ok(tx) => {
+            anyhow::ensure!(
+                tx_hash_matches(&tx.hash, hash),
+                "Lighter tx lookup for {hash} returned tx {}",
+                tx.hash,
+            );
+            Ok(Some(tx))
+        }
+        Err(LighterHttpError::Venue { code: 21500, .. }) => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("failed to look up Lighter tx {hash}")),
+    }
+}
+
+/// The create's own transaction, by its signed hash: executed, its order; failed (or applied as
+/// a no-op), rejected; pending or not listed, `None`.
+async fn own_create_outcome(
+    lost: &LostCreate,
+    lookup: &OrderReportLookup,
+) -> anyhow::Result<Option<LostCreateOutcome>> {
+    let context = &lost.context;
+    let signed = lost.signed;
+    let Some(tx) = tx_by_hash(context, signed.hash.as_str()).await? else {
+        return Ok(None);
+    };
+    validate_acked_create_tx(
+        &tx,
+        context.credential.account_index(),
+        context.credential.api_key_index(),
+        signed.index,
+        signed.nonce,
+        signed.hash.as_str(),
+    )?;
+    if matches!(tx.status, LighterTxStatus::Pending | LighterTxStatus::PendingFinal) {
+        log::warn!(
+            "Lighter create {} tx {} is {:?} at the venue",
+            lost.order.client_order_id(),
+            signed.hash,
+            tx.status,
+        );
+        return Ok(None);
+    }
+
+    Ok(Some(match tx_application_error(tx.status, &tx.event_info)? {
+        Some(detail) => LostCreateOutcome::Rejected(format!(
+            "{LIGHTER_CREATE_LOST}: create tx {} at nonce {} failed at the venue: {detail}; \
+             client index {}",
+            signed.hash, signed.nonce, signed.index,
+        )),
+        None => LostCreateOutcome::Landed(
+            collect_order(
+                &context.http_client,
+                &context.registry,
+                &context.credential,
+                lookup,
+            )
+            .await?,
+        ),
+    }))
+}
+
+/// Signs the fence at the create's nonce, without the allocator, and writes it; returns its
+/// hash. The resolver holds the gate exclusively and every other transaction on the key has
+/// answered, so the fence is the only one in flight.
+async fn send_fence(lost: &LostCreate) -> anyhow::Result<String> {
+    let context = &lost.context;
+    let signed = lost.signed;
+    let Some(timeout_secs) = lost.fence_timeout_secs else {
+        anyhow::bail!(
+            "no scheduled cancellation configured: cannot fence nonce {}",
+            signed.nonce,
+        );
+    };
+    let reserved = context.reserve_tx_context(None, signed.epoch, Some(signed.nonce))?;
+    log::warn!(
+        "Lighter create {} unanswered: venue nextNonce is its nonce {}; fencing it with the \
+         scheduled cancellation refresh",
+        lost.order.client_order_id(),
+        signed.nonce,
+    );
+    context
+        .refresh_scheduled_cancel_reserved(reserved, timeout_secs)
+        .await
+}
+
+/// Whether our fence executed at the create's nonce, by its own hash (type, account, key and
+/// nonce checked). Failed, pending or not listed: `false`.
+async fn fence_executed_at(lost: &LostCreate, hash: &str) -> anyhow::Result<bool> {
+    let context = &lost.context;
+    let Some(tx) = tx_by_hash(context, hash).await? else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        tx.tx_type == LighterTxType::CancelAllOrders as u8
+            && tx.account_index == context.credential.account_index()
+            && tx.api_key_index == context.credential.api_key_index()
+            && tx.nonce == lost.signed.nonce,
+        "Lighter fence tx {hash} does not match the fence: type {}, account {}, key {}, nonce {}",
+        tx.tx_type,
+        tx.account_index,
+        tx.api_key_index,
+        tx.nonce,
+    );
+    if matches!(tx.status, LighterTxStatus::Pending | LighterTxStatus::PendingFinal) {
+        return Ok(false);
+    }
+    Ok(tx_application_error(tx.status, &tx.event_info)?.is_none())
 }
 
 fn dispatch_query_order_report(
@@ -18888,7 +19539,8 @@ mod tests {
     #[case::wrong_hashes(200, "batch-a", 0, vec!["unknown"], 0, false)]
     #[case::wrong_id(200, "unknown", 0, vec!["hash-1", "hash-2"], 0, false)]
     #[case::stale(200, "batch-a", 1, vec!["hash-1", "hash-2"], 0, false)]
-    #[case::invalid_nonce(21104, "batch-a", 0, vec![], 0, true)]
+    // batch-b at the oldest nonce is still unanswered: a resync could sign it again (the alarm).
+    #[case::invalid_nonce(21104, "batch-a", 0, vec![], 0, false)]
     #[case::rejected(21727, "batch-a", 0, vec![], 0, false)]
     #[tokio::test]
     async fn batch_cancel_response_correlates_members_and_preserves_nonces(
@@ -18949,6 +19601,10 @@ mod tests {
             &hashes,
         );
         assert_eq!(resync, resync_expected);
+        assert_eq!(
+            client.dispatch.nonce_stream_ambiguous(),
+            code == LIGHTER_ERROR_CODE_INVALID_NONCE
+        );
         assert_eq!(acked.len(), acked_count);
         let rejected = code != 200;
         assert_eq!(

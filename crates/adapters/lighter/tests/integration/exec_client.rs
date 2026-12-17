@@ -253,6 +253,8 @@ struct TestServerState {
     trades_responses: Arc<tokio::sync::Mutex<VecDeque<Value>>>,
     next_rest_send_tx_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     hold_send_tx_acks: Arc<AtomicBool>,
+    tx_rows: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Value>>>,
+    tx_rows_only: Arc<AtomicBool>,
     next_send_tx_ack: Arc<tokio::sync::Mutex<Option<Value>>>,
     next_nonce: Arc<AtomicI64>,
     next_nonce_requested: tokio::sync::broadcast::Sender<i64>,
@@ -325,6 +327,8 @@ impl Default for TestServerState {
             trades_responses: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
             next_rest_send_tx_response: Arc::new(tokio::sync::Mutex::new(None)),
             hold_send_tx_acks: Arc::new(AtomicBool::new(false)),
+            tx_rows: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            tx_rows_only: Arc::new(AtomicBool::new(false)),
             next_send_tx_ack: Arc::new(tokio::sync::Mutex::new(None)),
             next_nonce: Arc::new(AtomicI64::new(TEST_NEXT_NONCE)),
             next_nonce_requested,
@@ -564,6 +568,10 @@ async fn tx(
             .into_response();
     };
 
+    if state.tx_rows_only.load(Ordering::Acquire) {
+        return tx_row(&state, tx_hash).await;
+    }
+
     let frames = state.send_txs.lock().await;
 
     let matched = frames.iter().rev().find_map(|frame| {
@@ -648,6 +656,41 @@ async fn tx(
         release.await;
     }
 
+    (StatusCode::OK, body.to_string()).into_response()
+}
+
+/// The venue's row for `tx_hash` when the test models each transaction itself
+/// (`tx_rows_only`): any status at any nonce, e.g. a failed or pending transaction, or a row
+/// whose fields do not match. Fields the row leaves out come from the sent frame with that hash.
+/// No row: not listed (`21500`). A row with a non-200 `code` is a refused read.
+async fn tx_row(state: &TestServerState, tx_hash: &str) -> Response {
+    let Some(mut body) = state.tx_rows.lock().await.get(tx_hash).cloned() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({"code":21500,"message":"transaction not found"}).to_string(),
+        )
+            .into_response();
+    };
+    if body["code"].as_i64().is_some_and(|code| code != 200) {
+        return (StatusCode::OK, body.to_string()).into_response();
+    }
+    let chain_id = state.chain_id.load(Ordering::Relaxed);
+    let sent = state.send_txs.lock().await.iter().find_map(|frame| {
+        (frame["type"] == "jsonapi/sendtx"
+            && order_tx_hash(send_tx_type(frame), &send_tx_info(frame), chain_id) == tx_hash)
+            .then(|| (send_tx_type(frame), send_tx_info(frame)))
+    });
+    let object = body.as_object_mut().expect("transaction row must be an object");
+    object.insert("code".to_string(), json!(200));
+    object.entry("hash").or_insert_with(|| json!(tx_hash));
+    object.entry("event_info").or_insert_with(|| json!(""));
+    if let Some((kind, info)) = sent {
+        object.entry("type").or_insert_with(|| json!(kind));
+        object.entry("info").or_insert_with(|| json!(info.to_string()));
+        object.entry("account_index").or_insert_with(|| info["AccountIndex"].clone());
+        object.entry("api_key_index").or_insert_with(|| info["ApiKeyIndex"].clone());
+        object.entry("nonce").or_insert_with(|| info["Nonce"].clone());
+    }
     (StatusCode::OK, body.to_string()).into_response()
 }
 
@@ -4914,9 +4957,11 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
     // Three creates in flight, as when a burst exceeds the venue's rate limit:
     // the first two are rate-limited and the third, signed after a rejected
     // nonce, is refused for its nonce. The rejections arrive out of order and
-    // name their transactions only by request ID. Each rejects its own order,
-    // the invalid nonce refreshes the baseline, and the next order re-signs the
-    // first rejected nonce, since rejected transactions consume none.
+    // name their transactions only by request ID. Each rejects its own order.
+    // The invalid nonce arrives while older transactions are still unanswered,
+    // so a resync could reissue their nonces: that raises the nonce alarm instead
+    // of resyncing, and the next order still re-signs the first rejected nonce
+    // because rejected transactions consume none.
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.expect("connect");
@@ -4993,14 +5038,10 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
     );
     assert_eq!(client.dispatch.pending_sendtx_len(), 0);
 
-    wait_until_async(
-        || async {
-            client.nonce_ready_connection_epoch.load(Ordering::Acquire)
-                == client.ws_client.connection_epoch()
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    assert!(
+        client.dispatch.nonce_stream_ambiguous(),
+        "a 21104 behind older unanswered transactions must raise the nonce alarm, not resync",
+    );
 
     let next = make_limit_order(
         "O-AFTER-REJECTIONS",
@@ -15574,3 +15615,6 @@ async fn test_scheduled_cancel_timeout_preserves_order_nonce_on_wire() {
 
 #[path = "inflight_cancel.rs"]
 mod inflight_cancel;
+
+#[path = "lost_create.rs"]
+mod lost_create;
