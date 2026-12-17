@@ -16,7 +16,7 @@
 //! Single-cancel sends use their own venue bucket (`lighter:tx:cancel`), so a
 //! burst of creates in the main transaction bucket never delays a cancel.
 
-use crate::common::rate_limit::{LIGHTER_TX_BUCKET, LIGHTER_TX_CANCEL_BUCKET};
+use crate::common::rate_limit::{LIGHTER_TX_BUCKET, LIGHTER_TX_CANCEL_BUCKET, build_tx_rate_limiter};
 
 use super::*;
 
