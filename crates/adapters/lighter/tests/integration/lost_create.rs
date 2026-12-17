@@ -1277,7 +1277,11 @@ async fn an_unanswered_ioc_create_is_left_to_its_receipt_probe() {
         cache.borrow().order(&id).unwrap().status(),
         OrderStatus::Submitted
     );
-    assert!(client.dispatch.create_submission_is_pending(&id, index, nonce));
+    assert!(
+        client
+            .dispatch
+            .create_submission_is_pending(&id, index, nonce)
+    );
     state.hold_send_tx_acks.store(false, Ordering::Release);
     client.disconnect().await.unwrap();
 }

@@ -1814,10 +1814,11 @@ impl WsDispatchState {
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
     ) -> bool {
-        self.pending_sendtx
-            .lock()
-            .iter()
-            .any(|pending| pending.kind.is_ioc_create_for(instrument_id, client_order_id))
+        self.pending_sendtx.lock().iter().any(|pending| {
+            pending
+                .kind
+                .is_ioc_create_for(instrument_id, client_order_id)
+        })
     }
 
     /// Whether a tx is still queued with no answer that a `21104` resync from the venue's
@@ -7148,9 +7149,15 @@ mod tests {
         queued_tx(&state, 100, "aa");
         let mut window = state.open_lost_window().unwrap();
         window.nonce_ready = Some((Arc::clone(&ready), 1));
-        let (next, _) = window.finish(7, 3, 101, Some(100), Some((1, "aa"))).unwrap();
+        let (next, _) = window
+            .finish(7, 3, 101, Some(100), Some((1, "aa")))
+            .unwrap();
         assert_eq!(next, 101);
-        assert_eq!(ready.load(Ordering::Acquire), 1, "the refresh the window did");
+        assert_eq!(
+            ready.load(Ordering::Acquire),
+            1,
+            "the refresh the window did"
+        );
         window.resolved();
         drop(window);
 
@@ -7162,7 +7169,13 @@ mod tests {
         queued_tx(&state, 101, "bb");
         let mut window = state.open_lost_window().unwrap();
         window.nonce_ready = Some((Arc::clone(&ready), 1));
-        assert_eq!(window.finish(7, 3, 101, Some(100), Some((1, "aa"))).unwrap().0, 101);
+        assert_eq!(
+            window
+                .finish(7, 3, 101, Some(100), Some((1, "aa")))
+                .unwrap()
+                .0,
+            101
+        );
         assert_eq!(ready.load(Ordering::Acquire), UNAVAILABLE);
         window.resolved();
         drop(window);
