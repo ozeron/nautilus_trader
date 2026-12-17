@@ -101,6 +101,11 @@ pyo3-async-runtimes = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
 
 [dev-dependencies]
+nt-dex-grvt = { path = "../grvt" }
+nt-dex-qfex = { path = "../qfex" }
+nautilus-binance = { workspace = true, features = ["arrow"] }
+nautilus-lighter = { workspace = true }
+nautilus-okx = { workspace = true }
 nautilus-execution = { workspace = true }
 nautilus-live = { workspace = true, features = ["node", "test-support"] }
 nautilus-persistence = { workspace = true }

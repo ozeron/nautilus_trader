@@ -6341,17 +6341,22 @@ dependencies = [
  "indexmap 2.14.2",
  "jiff 0.2.46",
  "log",
+ "nautilus-binance",
  "nautilus-common",
  "nautilus-core",
  "nautilus-execution",
+ "nautilus-lighter",
  "nautilus-live",
  "nautilus-model",
  "nautilus-network",
+ "nautilus-okx",
  "nautilus-persistence",
  "nautilus-serialization",
  "nautilus-system",
  "nautilus-testkit",
  "nautilus-trading",
+ "nt-dex-grvt",
+ "nt-dex-qfex",
  "parking_lot 0.13.0",
  "pyo3",
  "pyo3-async-runtimes",
@@ -7323,6 +7328,49 @@ dependencies = [
  "bytecount",
  "memchr",
  "nom 8.0.0",
+]
+
+[[package]]
+name = "nt-dex-grvt"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures-util",
+ "jiff 0.2.46",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-model",
+ "nautilus-network",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "nt-dex-qfex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures-util",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-model",
+ "nautilus-network",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "url",
 ]
 
 [[package]]
