@@ -35,7 +35,7 @@ use std::{
 use ahash::{AHashMap, AHashSet, RandomState};
 use anyhow::Context;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry, try_result::TryResult};
-use nautilus_common::messages::execution::ModifyOrder;
+use nautilus_common::messages::execution::{CancelOrder, ModifyOrder};
 use nautilus_core::{
     AtomicTime, UUID4, UnixNanos,
     datetime::{MILLISECONDS_IN_SECOND, NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY},
@@ -115,10 +115,19 @@ pub(crate) struct OrderIdentity {
     triggered_emitted: Arc<AtomicBool>,
 }
 
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct SignedCreate {
+    pub(crate) index: i64,
+    pub(crate) epoch: u64,
+    pub(crate) nonce: i64,
+}
+
 #[derive(Debug, Default)]
 struct OrderIdentityBinding {
     venue_order_id: Option<VenueOrderId>,
     order_version: Option<NonZeroU64>,
+    // Signed before transport enqueue. Retain across fills until the cancel tx resolves.
+    signed_create: Option<SignedCreate>,
     submission_nonce: Option<i64>,
     require_venue_order_id: bool,
     external_venue_ids: AHashSet<VenueOrderId>,
@@ -448,6 +457,22 @@ impl OrderIdentity {
 
     fn mark_submission(&self, nonce: i64) {
         self.binding.lock().submission_nonce = Some(nonce);
+    }
+
+    pub(crate) fn mark_signed_create(&self, epoch: u64, nonce: i64) {
+        self.binding.lock().signed_create = Some(SignedCreate {
+            index: self.client_order_index,
+            epoch,
+            nonce,
+        });
+    }
+
+    pub(crate) fn signed_create(&self) -> Option<SignedCreate> {
+        self.binding.lock().signed_create
+    }
+
+    pub(crate) fn observe_canceled(&self) {
+        self.binding.lock().signed_create = None;
     }
 
     fn bind_venue_order_id(&self, venue_order_id: VenueOrderId) -> bool {
@@ -2069,23 +2094,71 @@ impl WsDispatchState {
     }
 
     /// Register the client index and identity for one create as one registry operation.
-    pub(crate) fn register_create_identity(&self, order: &OrderAny) -> anyhow::Result<i64> {
+    pub(crate) fn register_create_identity(
+        &self,
+        order: &OrderAny,
+    ) -> anyhow::Result<OrderIdentity> {
         let _guard = self.create_registry.lock();
         let cloid = order.client_order_id();
         let client_order_index =
             self.register_cloid(self.derive_client_order_index(&cloid), cloid)?;
-        self.register_order_identity(
-            cloid,
-            OrderIdentity::new(
-                order.instrument_id(),
-                order.strategy_id(),
-                order.order_side(),
-                order.order_type(),
-                client_order_index,
-            )
-            .with_order(order),
+        let identity = OrderIdentity::new(
+            order.instrument_id(),
+            order.strategy_id(),
+            order.order_side(),
+            order.order_type(),
+            client_order_index,
+        )
+        .with_order(order);
+        self.register_order_identity(cloid, identity.clone());
+        Ok(identity)
+    }
+
+    /// Keep terminal retirement and create rejection from racing pending-cancel registration.
+    pub(crate) fn with_inflight_cancel_target<T>(
+        &self,
+        cmd: &CancelOrder,
+        sign: impl FnOnce(Option<SignedCreate>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let events = self.order_events.lock();
+        let _registry = self.create_registry.lock();
+        let cloid = &cmd.client_order_id;
+        let terminal_pending = self
+            .terminals_pending
+            .lock()
+            .get(cloid)
+            .is_some_and(PendingTerminal::requires_complete_fills)
+            || (events
+                .get(cloid)
+                .and_then(|deferred| deferred.order.as_ref())
+                .is_some_and(|order| order.status.is_terminal())
+                && !self.has_pending_modify(cloid)
+                && self
+                    .order_identity(cloid)
+                    .is_some_and(|identity| identity.child_fill_baseline().is_some()));
+        anyhow::ensure!(
+            !terminal_pending,
+            "Lighter cannot cancel an order with a confirmed terminal state"
         );
-        Ok(client_order_index)
+        // An accept may have arrived while acquiring the locks.
+        if self.lookup_venue_order_id(cloid).is_some() {
+            return sign(None);
+        }
+        let target = self.order_identities.get(cloid).and_then(|identity| {
+            let binding = identity.binding.lock();
+            (identity.instrument_id == cmd.instrument_id
+                && identity.strategy_id == cmd.strategy_id
+                && binding.create_resolution != CreateResolution::Rejected
+                && binding.external_venue_ids.is_empty())
+            .then_some(binding.signed_create)
+            .flatten()
+        });
+        let create = target.filter(|create| {
+            self.cloid_map.get(&create.index).is_some_and(|id| *id == *cloid)
+        }).with_context(|| format!(
+            "cannot cancel Lighter order {cloid}: venue order_id not yet known and no signed local create"
+        ))?;
+        sign(Some(create))
     }
 
     pub(crate) fn mark_order_submission(&self, cloid: &ClientOrderId, nonce: i64) {

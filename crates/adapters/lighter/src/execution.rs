@@ -153,7 +153,7 @@ use crate::{
         dispatch::{
             DeferredOrderEvents, LIGHTER_INSTRUMENT_CACHE, MAX_RECONCILIATION_PAGES,
             ObservedChildFill, OrderIdentity, OrderReportLookup, OrderShapeSnapshot,
-            PendingOrderAction, PendingSendTx, PendingSendTxKind, PendingTerminal,
+            PendingOrderAction, PendingSendTx, PendingSendTxKind, PendingTerminal, SignedCreate,
             TradeDedupSource, WsDispatchState, cache_instruments_for_reports, collect_order,
             collect_order_while_pending, derive_market_order_price_ticks, evict_terminal_mappings,
             fills_for_order, lookup_create_order_status_report, nautilus_to_lighter_order_type,
@@ -2108,10 +2108,39 @@ impl LighterExecutionClient {
 
         let emit_cancel_rejected = self.can_emit_order_cancel_rejected(&cmd.client_order_id);
 
-        let prepared = match self
-            .prepare_cancel_order_plan(cmd)
-            .and_then(|plan| context.sign_cancel_order(&plan))
+        let sign_after_create = |signed_create: Option<SignedCreate>| {
+            let plan = self.prepare_cancel_order_plan_without_terminal_check(
+                cmd,
+                signed_create.map(|c| c.index),
+            )?;
+            let prepared = context.sign_cancel_after_create(&plan, signed_create)?;
+            self.dispatch.register_cancel_command(
+                cmd.client_order_id,
+                cmd.command_id,
+                emit_cancel_rejected,
+            );
+            Ok(prepared)
+        };
+
+        let result = if cmd.venue_order_id.is_some()
+            || self
+                .dispatch
+                .lookup_venue_order_id(&cmd.client_order_id)
+                .is_some()
         {
+            if self.cancel_terminal_pending(&cmd.client_order_id) {
+                Err(anyhow::anyhow!(
+                    "Lighter cannot cancel an order with a confirmed terminal state"
+                ))
+            } else {
+                sign_after_create(None)
+            }
+        } else {
+            self.dispatch
+                .with_inflight_cancel_target(cmd, sign_after_create)
+        };
+
+        let prepared = match result {
             Ok(prepared) => prepared,
             Err(e) => {
                 let reason = format!("Lighter cancel_order failed: {e:#}");
@@ -2130,12 +2159,6 @@ impl LighterExecutionClient {
                 return;
             }
         };
-
-        self.dispatch.register_cancel_command(
-            cmd.client_order_id,
-            cmd.command_id,
-            emit_cancel_rejected,
-        );
 
         self.spawn_task("cancel_order", async move {
             context
@@ -2203,7 +2226,7 @@ impl LighterExecutionClient {
                 continue;
             }
 
-            match self.prepare_cancel_order_plan(cancel) {
+            match self.prepare_cancel_order_plan(cancel, None) {
                 Ok(plan) => {
                     let group = self
                         .prepare_oco_cancel_plans(cancel)
@@ -2270,12 +2293,23 @@ impl LighterExecutionClient {
             .is_none_or(|order| order.is_pending_cancel())
     }
 
-    fn prepare_cancel_order_plan(&self, cmd: &CancelOrder) -> anyhow::Result<CancelOrderPlan> {
+    fn prepare_cancel_order_plan(
+        &self,
+        cmd: &CancelOrder,
+        client_index: Option<i64>,
+    ) -> anyhow::Result<CancelOrderPlan> {
         anyhow::ensure!(
             !self.cancel_terminal_pending(&cmd.client_order_id),
             "Lighter cannot cancel an order with a confirmed terminal state"
         );
+        self.prepare_cancel_order_plan_without_terminal_check(cmd, client_index)
+    }
 
+    fn prepare_cancel_order_plan_without_terminal_check(
+        &self,
+        cmd: &CancelOrder,
+        client_index: Option<i64>,
+    ) -> anyhow::Result<CancelOrderPlan> {
         let market_index = self
             .registry
             .market_index(&cmd.instrument_id)
@@ -2288,30 +2322,27 @@ impl LighterExecutionClient {
 
         self.core.cache().try_order(&cmd.client_order_id)?;
 
-        // Lighter cancel_order targets a single order by venue order_id.
-        // The map is populated on the first OrderStatusReport for the cloid.
-        let voi = cmd
+        let venue_order_id = cmd
             .venue_order_id
-            .or_else(|| self.dispatch.lookup_venue_order_id(&cmd.client_order_id))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "cannot cancel Lighter order {}: venue order_id not yet known \
-                     (await OrderAccepted before issuing cancel)",
+            .or_else(|| self.dispatch.lookup_venue_order_id(&cmd.client_order_id));
+        let venue_index = match venue_order_id {
+            Some(voi) => voi.as_str().parse::<i64>().with_context(|| {
+                format!("Lighter venue_order_id `{voi}` is not an integer index")
+            })?,
+            None => client_index.with_context(|| {
+                format!(
+                    "cannot cancel Lighter order {}: venue order_id not yet known",
                     cmd.client_order_id,
                 )
-            })?;
-
-        let venue_index: i64 = voi
-            .as_str()
-            .parse()
-            .with_context(|| format!("Lighter venue_order_id `{voi}` is not an integer index"))?;
+            })?,
+        };
 
         Ok(CancelOrderPlan {
             command_id: Some(cmd.command_id),
             client_order_id: cmd.client_order_id,
             strategy_id: cmd.strategy_id,
             instrument_id: cmd.instrument_id,
-            venue_order_id: Some(voi),
+            venue_order_id,
             market_index,
             venue_index,
         })
@@ -3823,7 +3854,8 @@ impl FanoutDispatchContext {
         self.validate_day_expiry(plan)?;
         let signer = self.credential.tx_signer()?;
         let cloid = plan.order.client_order_id();
-        let client_order_index = self.dispatch.register_create_identity(&plan.order)?;
+        let identity = self.dispatch.register_create_identity(&plan.order)?;
+        let client_order_index = identity.client_order_index;
 
         let ReservedTxContext {
             context,
@@ -3858,6 +3890,7 @@ impl FanoutDispatchContext {
             serde_json::value::RawValue::from_string(TxInfoJson::create_order(&tx, &signed)?)
                 .context("failed to wrap signed Lighter tx_info JSON")?;
 
+        identity.mark_signed_create(send_reservation.connection_epoch, nonce);
         rollback_guard.disarm();
 
         Ok(PreparedCreateOrder {
@@ -3889,11 +3922,13 @@ impl FanoutDispatchContext {
         );
 
         for leg in &plan.orders {
-            let index = self.dispatch.register_create_identity(&leg.order)?;
-            guards.push(
+            let identity = self.dispatch.register_create_identity(&leg.order)?;
+            let index = identity.client_order_index;
+            guards.push((
+                identity,
                 TxDispatchGuard::new(self.dispatch.clone(), &self.credential, None)
                     .with_order_identity(leg.order.client_order_id(), index),
-            );
+            ));
             bodies.push(leg.order_info(index));
             orders.push((leg.order.clone(), index));
         }
@@ -3911,7 +3946,11 @@ impl FanoutDispatchContext {
         )?)
         .context("failed to wrap signed Lighter grouped tx_info JSON")?;
 
-        for guard in &mut guards {
+        for (identity, guard) in &mut guards {
+            identity.mark_signed_create(
+                reserved.send_reservation.connection_epoch,
+                reserved.context.nonce,
+            );
             guard.disarm();
         }
 
@@ -4094,6 +4133,14 @@ impl FanoutDispatchContext {
     }
 
     fn sign_cancel_order(&self, plan: &CancelOrderPlan) -> anyhow::Result<PreparedCancelOrder> {
+        self.sign_cancel_after_create(plan, None)
+    }
+
+    fn sign_cancel_after_create(
+        &self,
+        plan: &CancelOrderPlan,
+        signed_create: Option<SignedCreate>,
+    ) -> anyhow::Result<PreparedCancelOrder> {
         let signer = self.credential.tx_signer()?;
         let ReservedTxContext {
             context,
@@ -4108,6 +4155,13 @@ impl FanoutDispatchContext {
             &self.credential,
             Some(send_reservation.allocation),
         );
+
+        if let Some(create) = signed_create {
+            anyhow::ensure!(
+                send_reservation.connection_epoch == create.epoch && nonce > create.nonce,
+                "cannot cancel by client index across a Lighter nonce reset"
+            );
+        }
 
         let tx = CancelOrderTxInfo {
             context,
@@ -4930,6 +4984,7 @@ async fn run_acked_action_probe(pending: &PendingSendTx, context: &AckedOrderPro
         client_order_id, ..
     } = pending.kind
         && !action_can_settle_create(pending, context)
+        && !is_single_client_index_cancel(pending)
     {
         let Some(token) = context.dispatch.pending_cancel_token(
             &client_order_id,
@@ -5141,8 +5196,7 @@ async fn probe_acked_action(
 ) -> anyhow::Result<()> {
     let (client_order_id, _) = acked_action_identity(pending)?;
     for attempt in 1..=ACKED_ORDER_PROBE_ATTEMPTS {
-        if !acked_action_is_pending(pending, context) && !action_can_settle_create(pending, context)
-        {
+        if !needs_action_result(pending, context) {
             return Ok(());
         }
 
@@ -5423,6 +5477,49 @@ fn action_can_settle_create(pending: &PendingSendTx, context: &AckedOrderProbeCo
     )
 }
 
+// A batch can also address an implicit OCO peer by index. Only the single-order
+// path signs a standalone cancel without a venue ID.
+fn is_single_client_index_cancel(pending: &PendingSendTx) -> bool {
+    pending.batch_id.is_none()
+        && matches!(
+            pending.kind,
+            PendingSendTxKind::Cancel {
+                venue_order_id: None,
+                command_id: Some(_),
+                ..
+            }
+        )
+}
+
+fn fill_retired_cancel_needs_result(
+    pending: &PendingSendTx,
+    context: &AckedOrderProbeContext,
+) -> bool {
+    // A fill can retire the order before the venue reports the cancel tx's
+    // application error. Keep that command's bounded, hash-verified probe.
+    let PendingSendTxKind::Cancel {
+        client_order_id, ..
+    } = pending.kind
+    else {
+        return false;
+    };
+    is_single_client_index_cancel(pending)
+        && context.connection_epoch.load(Ordering::Acquire) == pending.connection_epoch
+        && context
+            .dispatch
+            .order_identity(&client_order_id)
+            .and_then(|identity| identity.signed_create())
+            .is_some_and(|create| {
+                create.epoch == pending.connection_epoch && create.nonce < pending.nonce
+            })
+}
+
+fn needs_action_result(pending: &PendingSendTx, context: &AckedOrderProbeContext) -> bool {
+    acked_action_is_pending(pending, context)
+        || action_can_settle_create(pending, context)
+        || fill_retired_cancel_needs_result(pending, context)
+}
+
 async fn resolve_acked_action(
     pending: &PendingSendTx,
     context: &AckedOrderProbeContext,
@@ -5451,8 +5548,13 @@ async fn resolve_acked_action(
 
     let is_modify = tx_type == LighterTxType::ModifyOrder;
 
-    if !acked_action_is_pending(pending, context) {
-        return Ok(!action_can_settle_create(pending, context));
+    if !needs_action_result(pending, context) {
+        return Ok(true);
+    }
+    if !acked_action_is_pending(pending, context)
+        && !fill_retired_cancel_needs_result(pending, context)
+    {
+        return Ok(false);
     }
 
     if let Some(detail) = tx_application_error(tx.status, &tx.event_info)? {
@@ -5484,6 +5586,9 @@ async fn resolve_acked_action(
     }
 
     if tx.status == LighterTxStatus::Executed {
+        if !acked_action_is_pending(pending, context) {
+            return Ok(true);
+        }
         if is_modify {
             context
                 .dispatch
@@ -8534,7 +8639,7 @@ impl LighterExecutionClient {
             return None;
         }
 
-        let original = self.prepare_cancel_order_plan(cmd).ok()?;
+        let original = self.prepare_cancel_order_plan(cmd, None).ok()?;
 
         let expected_venue = order.venue_order_id().or_else(|| {
             self.dispatch
@@ -13054,6 +13159,7 @@ fn dispatch_tracked_order_event(
             OrderEventAny::Triggered(triggered)
         }
         ParsedOrderEvent::Canceled(e) => {
+            identity.observe_canceled();
             ensure_accepted_emitted(
                 cloid,
                 venue_order_id,
@@ -24360,7 +24466,7 @@ mod tests {
 
         let orders = ["O-GROUP-FIRST", "O-GROUP-SECOND"].map(|id| {
             let order = test_limit_order(&mut factory, instrument_id, id);
-            let index = client.dispatch.register_create_identity(&order).unwrap();
+            let index = client.dispatch.register_create_identity(&order).unwrap().client_order_index;
             (order, index)
         });
 
@@ -25952,7 +26058,7 @@ mod tests {
         let venue = VenueOrderId::from("123");
         let mut factory = test_order_factory();
         let order = test_limit_order(&mut factory, instrument, id.as_str());
-        let index = client.dispatch.register_create_identity(&order).unwrap();
+        let index = client.dispatch.register_create_identity(&order).unwrap().client_order_index;
         enqueue_cancel(&client, instrument, id, venue, 12);
         let pending = client.dispatch.pop_pending_sendtx_head().unwrap();
         let order = reconciliation_raw_order(index, venue, LighterOrderStatus::Open);
@@ -26064,7 +26170,7 @@ mod tests {
             .nonce_manager
             .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
-        let client_order_index = client.dispatch.register_create_identity(&order).unwrap();
+        let client_order_index = client.dispatch.register_create_identity(&order).unwrap().client_order_index;
         client.dispatch.enqueue_pending_sendtx(PendingSendTx {
             batch_id: None,
             connection_epoch: 0,
@@ -26146,7 +26252,7 @@ mod tests {
             .nonce_manager
             .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
-        let client_order_index = client.dispatch.register_create_identity(&order).unwrap();
+        let client_order_index = client.dispatch.register_create_identity(&order).unwrap().client_order_index;
         client.dispatch.enqueue_pending_sendtx(PendingSendTx {
             batch_id: None,
             connection_epoch: 0,
@@ -31714,7 +31820,7 @@ mod tests {
         let venue = VenueOrderId::from("123");
         let mut factory = test_order_factory();
         let cached = test_limit_order(&mut factory, instrument, id.as_str());
-        let index = client.dispatch.register_create_identity(&cached).unwrap();
+        let index = client.dispatch.register_create_identity(&cached).unwrap().client_order_index;
         client
             .dispatch
             .mark_order_submission(&id, TEST_SUBMISSION_NONCE);
@@ -32885,7 +32991,7 @@ mod tests {
             .quantity(Quantity::from("0.0027"))
             .price(Price::from("2352.74"))
             .build();
-        let sell_index = rig.dispatch.register_create_identity(&sell_order).unwrap();
+        let sell_index = rig.dispatch.register_create_identity(&sell_order).unwrap().client_order_index;
         rig.dispatch
             .mark_order_submission(&sell_id, TEST_SUBMISSION_NONCE + 1);
         cache
@@ -33654,7 +33760,7 @@ mod tests {
         let later_venue = VenueOrderId::new("710103");
         let later = later_order(rig.instrument_id, later_id);
         let later_index = if acceptance_pending {
-            let index = client.dispatch.register_create_identity(&later).unwrap();
+            let index = client.dispatch.register_create_identity(&later).unwrap().client_order_index;
             client.dispatch.mark_order_submission(&later_id, 21);
             assert_eq!(
                 client
@@ -33967,7 +34073,7 @@ mod tests {
         let (mut client, mut rig, mut frame, _) = child_report_replay(false);
         client.dispatch = WsDispatchState::new();
         let order = client.core.cache().order_owned(&rig.cloid).unwrap();
-        let index = client.dispatch.register_create_identity(&order).unwrap();
+        let index = client.dispatch.register_create_identity(&order).unwrap().client_order_index;
         frame.client_order_index = index;
         frame.client_order_id = index.to_string();
         if !owned {
@@ -34083,7 +34189,7 @@ mod tests {
 
         if !seeded {
             client.dispatch = WsDispatchState::new();
-            frame.client_order_index = client.dispatch.register_create_identity(&order).unwrap();
+            frame.client_order_index = client.dispatch.register_create_identity(&order).unwrap().client_order_index;
             frame.client_order_id = frame.client_order_index.to_string();
         }
 
@@ -34284,7 +34390,7 @@ mod tests {
         client.dispatch = WsDispatchState::new();
         let order = client.core.cache().order_owned(&rig.cloid).unwrap();
         let venue = order.venue_order_id().unwrap();
-        let index = client.dispatch.register_create_identity(&order).unwrap();
+        let index = client.dispatch.register_create_identity(&order).unwrap().client_order_index;
         assert_eq!(client.dispatch.lookup_venue_order_id(&rig.cloid), None);
         assert!(client.dispatch.seeded_child_order(&rig.cloid).is_none());
 
@@ -34455,7 +34561,7 @@ mod tests {
         let (client, mut rig, mut frame, _) = child_report_replay(false);
         let order = client.core.cache().order_owned(&rig.cloid).unwrap();
         let target = order.venue_order_id().unwrap();
-        let index = client.dispatch.register_create_identity(&order).unwrap();
+        let index = client.dispatch.register_create_identity(&order).unwrap().client_order_index;
         client.dispatch.mark_order_submission(&rig.cloid, 11);
         enqueue_modify(&client, rig.instrument_id, rig.cloid, target, 13);
         let pending = client.dispatch.pop_pending_sendtx_head().unwrap();
@@ -34493,7 +34599,7 @@ mod tests {
         let (client, mut rig, frame, _) = child_report_replay(false);
         let order = client.core.cache().order_owned(&rig.cloid).unwrap();
         let target = order.venue_order_id().unwrap();
-        let index = client.dispatch.register_create_identity(&order).unwrap();
+        let index = client.dispatch.register_create_identity(&order).unwrap().client_order_index;
         let plan = client
             .prepare_modify_order_plan(&child_modify_command(&rig, Some(target)))
             .unwrap();
@@ -34605,7 +34711,7 @@ mod tests {
         if first_live || page_error {
             client.dispatch = WsDispatchState::new();
             let order = client.core.cache().order_owned(&rig.cloid).unwrap();
-            let index = client.dispatch.register_create_identity(&order).unwrap();
+            let index = client.dispatch.register_create_identity(&order).unwrap().client_order_index;
             trade.bid_client_id = index;
             trade.bid_client_id_str = Some(index.to_string());
         }

@@ -252,6 +252,7 @@ struct TestServerState {
     trades_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     trades_responses: Arc<tokio::sync::Mutex<VecDeque<Value>>>,
     next_rest_send_tx_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    hold_send_tx_acks: Arc<AtomicBool>,
     next_send_tx_ack: Arc<tokio::sync::Mutex<Option<Value>>>,
     next_nonce: Arc<AtomicI64>,
     next_nonce_requested: tokio::sync::broadcast::Sender<i64>,
@@ -323,6 +324,7 @@ impl Default for TestServerState {
             trades_response: Arc::new(tokio::sync::Mutex::new(None)),
             trades_responses: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
             next_rest_send_tx_response: Arc::new(tokio::sync::Mutex::new(None)),
+            hold_send_tx_acks: Arc::new(AtomicBool::new(false)),
             next_send_tx_ack: Arc::new(tokio::sync::Mutex::new(None)),
             next_nonce: Arc::new(AtomicI64::new(TEST_NEXT_NONCE)),
             next_nonce_requested,
@@ -877,6 +879,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                     }
                     "jsonapi/sendtx" => {
                         state.send_txs.lock().await.push(value);
+                        if state.hold_send_tx_acks.load(Ordering::Acquire) {
+                            continue;
+                        }
 
                         // Ack so the handler clears the pending sendTx head.
                         // No `tx_hash`: the mock cannot recompute the
@@ -12701,7 +12706,11 @@ async fn test_modify_order_rest_confirms_cached_target_and_records_version(#[cas
     let venue = VenueOrderId::new("281476929510590");
     let id = order.client_order_id();
     let index = if unbound {
-        let index = client.dispatch.register_create_identity(&order).unwrap();
+        let index = client
+            .dispatch
+            .register_create_identity(&order)
+            .unwrap()
+            .client_order_index;
         client
             .dispatch
             .mark_order_submission(&id, TEST_NEXT_NONCE - 1);
@@ -15562,3 +15571,6 @@ async fn test_scheduled_cancel_timeout_preserves_order_nonce_on_wire() {
     assert!(client.pending_tasks_all_finished());
     assert_eq!(state.send_txs().await, frames);
 }
+
+#[path = "inflight_cancel.rs"]
+mod inflight_cancel;
