@@ -2574,7 +2574,18 @@ impl LighterExecutionClient {
                 tx_hash,
             };
 
-            dispatch.enqueue_pending_sendtx(pending.clone());
+            if let Err(refused) = dispatch.enqueue_exposure_sendtx(pending.clone()) {
+                refuse_unsent_after_nonce_alarm(
+                    &dispatch,
+                    &credential,
+                    &emitter,
+                    &refused,
+                    send_reservation.allocation,
+                    clock.get_time_ns(),
+                );
+                send_reservation.release();
+                return Ok(());
+            }
             spawn_order_probe(&pending, probe_context, false);
 
             if let Err(e) = ws_client
@@ -4194,7 +4205,7 @@ impl FanoutDispatchContext {
         log::debug!("Lighter submit_order: queueing CreateOrder tx for {client_order_id}");
         send_reservation.wait_for_turn().await;
         await_tx_quota_counted(&self.tx_rate_limiter, &self.limiter_waits).await;
-        self.dispatch.enqueue_pending_sendtx(PendingSendTx {
+        if let Err(refused) = self.dispatch.enqueue_exposure_sendtx(PendingSendTx {
             batch_id: None,
             connection_epoch,
             kind: PendingSendTxKind::Create {
@@ -4207,7 +4218,18 @@ impl FanoutDispatchContext {
             nonce_allocation_id: send_reservation.allocation.id,
             api_key_index,
             tx_hash: tx_hash.clone(),
-        });
+        }) {
+            refuse_unsent_after_nonce_alarm(
+                &self.dispatch,
+                &self.credential,
+                &self.emitter,
+                &refused,
+                send_reservation.allocation,
+                self.clock.get_time_ns(),
+            );
+            send_reservation.release();
+            return;
+        }
 
         let written = self
             .ws_client
@@ -4486,6 +4508,32 @@ impl FanoutDispatchContext {
         group[0].send_reservation.wait_for_turn().await;
         await_tx_quota_counted(&self.tx_rate_limiter, &self.limiter_waits).await;
 
+        // Queue each entry at the wire boundary; a create or modify meeting the nonce alarm is
+        // refused here and left out of the message (cancels still go).
+        let now = self.clock.get_time_ns();
+        let mut queued = Vec::with_capacity(group.len());
+        for mut prepared in group {
+            prepared.pending.batch_id = Some(id.clone());
+            prepared.pending.submitted_at = now;
+            if self.enqueue_batch_tx(&prepared) {
+                queued.push(prepared);
+            } else {
+                refuse_unsent_after_nonce_alarm(
+                    &self.dispatch,
+                    &self.credential,
+                    &self.emitter,
+                    &prepared.pending,
+                    prepared.send_reservation.allocation,
+                    now,
+                );
+                prepared.send_reservation.release();
+            }
+        }
+        let mut group = queued;
+        if group.is_empty() {
+            return id;
+        }
+
         let data = crate::websocket::messages::LighterWsSendTxBatch {
             id: id.clone(),
             tx_types: serde_json::to_string(
@@ -4503,12 +4551,6 @@ impl FanoutDispatchContext {
             )
             .expect("transaction strings serialize"),
         };
-
-        for prepared in &mut group {
-            prepared.pending.batch_id = Some(id.clone());
-            prepared.pending.submitted_at = self.clock.get_time_ns();
-            self.enqueue_batch_tx(prepared);
-        }
 
         let result = self
             .ws_client
@@ -4547,16 +4589,28 @@ impl FanoutDispatchContext {
         id
     }
 
-    fn enqueue_batch_tx(&self, prepared: &PreparedBatchTx) {
+    /// Queues one batch entry; false when the nonce alarm refuses a create or modify (not queued).
+    fn enqueue_batch_tx(&self, prepared: &PreparedBatchTx) -> bool {
         for (order, _) in prepared.pending.kind.creates() {
             self.emitter.emit_order_submitted(order);
         }
 
-        self.dispatch
-            .enqueue_pending_sendtx(prepared.pending.clone());
+        if prepared.pending.kind.changes_exposure() {
+            if self
+                .dispatch
+                .enqueue_exposure_sendtx(prepared.pending.clone())
+                .is_err()
+            {
+                return false;
+            }
+        } else {
+            self.dispatch
+                .enqueue_pending_sendtx(prepared.pending.clone());
+        }
         if matches!(prepared.pending.kind, PendingSendTxKind::Modify { .. }) {
             spawn_order_probe(&prepared.pending, self.probe_context(), false);
         }
+        true
     }
 
     fn handle_batch_send_failure(&self, prepared: &PreparedBatchTx, error: &LighterWsError) {
@@ -9995,6 +10049,45 @@ fn refuse_on_nonce_alarm(dispatch: &WsDispatchState, kind: &str) -> anyhow::Resu
         "{LIGHTER_NONCE_ALARM}: the nonce stream is ambiguous; no {kind} signs, cancels only",
     );
     Ok(())
+}
+
+/// A create, grouped create or modify signed before the nonce alarm reached the wire boundary
+/// after it ([`WsDispatchState::enqueue_exposure_sendtx`] handed it back): it is never written.
+/// Its nonce and order identities go back and the command ends as never sent (`OrderRejected`
+/// after `OrderSubmitted`, a modify denial).
+fn refuse_unsent_after_nonce_alarm(
+    dispatch: &WsDispatchState,
+    credential: &Credential,
+    emitter: &ExecutionEventEmitter,
+    pending: &PendingSendTx,
+    allocation: NonceAllocation,
+    now: UnixNanos,
+) {
+    let reason = format!(
+        "{LIGHTER_NONCE_ALARM}: the nonce stream is ambiguous; the queued write was not sent"
+    );
+    log::error!(
+        "{reason}: tx_hash={} nonce={} api_key_index={}",
+        pending.tx_hash,
+        pending.nonce,
+        pending.api_key_index,
+    );
+    for (order, client_order_index) in pending.kind.creates() {
+        dispatch.forget_cloid(client_order_index);
+        dispatch.forget_order_identity(&order.client_order_id());
+        emitter.emit_order_rejected(order, &reason, now, false);
+    }
+    if matches!(pending.kind, PendingSendTxKind::Modify { .. }) {
+        reject_modify_order(
+            dispatch,
+            emitter,
+            pending,
+            &CommandFailure::NotSent(reason),
+            now,
+            false,
+        );
+    }
+    rollback_tx_dispatch(dispatch, credential, allocation);
 }
 
 /// A signed create with no venue answer, claimed for resolution: the order, its signed nonce,

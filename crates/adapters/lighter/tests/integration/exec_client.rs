@@ -114,8 +114,8 @@ use serde_json::{Value, json};
 use ustr::Ustr;
 
 use super::{
-    AckedOrderProbeContext, handle_send_tx_ack_for_connection, run_acked_action_probe,
-    run_order_probe,
+    AckedOrderProbeContext, CancelOrderPlan, PreparedBatchTx, handle_send_tx_ack_for_connection,
+    run_acked_action_probe, run_order_probe,
 };
 use crate::{
     common::{
@@ -5059,6 +5059,116 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
         TEST_NEXT_NONCE
     );
 
+    client.disconnect().await.expect("disconnect");
+}
+
+/// A create signed before the nonce alarm, still waiting for its send turn when the alarm is
+/// latched (a hashless 21104 behind an older unanswered tx), never reaches the wire.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_create_signed_before_the_nonce_alarm_is_not_written_after_it() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    let order = make_limit_order(
+        "O-SIGNED-BEFORE-ALARM",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    let plan = client.prepare_create_order_plan(&order, None).unwrap();
+    let context = client
+        .fanout_dispatch_context(client.credential.as_ref().unwrap())
+        .unwrap();
+    let prepared = context.sign_create_order(&plan).unwrap();
+    let sent = state.send_txs().await.len();
+
+    client.dispatch.raise_nonce_alarm();
+    context.send_create_order(prepared).await;
+
+    let submitted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(submitted, Some(OrderEventAny::Submitted(_))),
+        "{submitted:?}"
+    );
+    match next_order_event(&mut rx, Duration::from_secs(2)).await {
+        Some(OrderEventAny::Rejected(r)) => {
+            assert_eq!(r.client_order_id, order.client_order_id());
+            assert!(r.reason.contains("LIGHTER_NONCE_ALARM"), "{}", r.reason);
+        }
+        other => panic!("expected OrderRejected, was {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(state.send_txs().await.len(), sent, "nothing reaches the wire");
+    assert_eq!(client.dispatch.pending_sendtx_len(), 0);
+    assert!(client.dispatch.order_identity(&order.client_order_id()).is_none());
+    assert_eq!(next_issued_nonce(&client), TEST_NEXT_NONCE, "its nonce went back");
+    client.disconnect().await.expect("disconnect");
+}
+
+/// In a batch reaching the wire after the nonce alarm, the create is left out and refused; the
+/// cancel still goes.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_batch_after_the_nonce_alarm_sends_its_cancel_and_refuses_its_create() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    let order = make_limit_order(
+        "O-BATCH-AFTER-ALARM",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    let plan = client.prepare_create_order_plan(&order, None).unwrap();
+    let context = client
+        .fanout_dispatch_context(client.credential.as_ref().unwrap())
+        .unwrap();
+    let create = context.sign_create_order(&plan).unwrap();
+    let cancel = context
+        .sign_cancel_order(&CancelOrderPlan {
+            command_id: Some(UUID4::new()),
+            client_order_id: ClientOrderId::from("O-RESTING"),
+            strategy_id: StrategyId::from("S-001"),
+            instrument_id: order.instrument_id(),
+            venue_order_id: Some(VenueOrderId::from("123")),
+            market_index: TEST_MARKET_INDEX,
+            venue_index: 123,
+        })
+        .unwrap();
+    let cancel_nonce = cancel.nonce;
+    let sent = state.send_txs().await.len();
+
+    client.dispatch.raise_nonce_alarm();
+    context
+        .send_batch(vec![
+            PreparedBatchTx::from(create),
+            PreparedBatchTx::from((cancel, false)),
+        ])
+        .await;
+
+    let mut rejected = None;
+    while let Some(event) = next_order_event(&mut rx, Duration::from_millis(500)).await {
+        if let OrderEventAny::Rejected(r) = event {
+            rejected = Some(r);
+        }
+    }
+    let rejected = rejected.expect("the create is rejected");
+    assert_eq!(rejected.client_order_id, order.client_order_id());
+    assert!(rejected.reason.contains("LIGHTER_NONCE_ALARM"), "{}", rejected.reason);
+    let frames = state.send_txs().await;
+    assert_eq!(frames.len(), sent + 1, "one batch frame");
+    let infos = batch_cancel_infos(&frames[sent]);
+    assert_eq!(infos.len(), 1, "the cancel only");
+    assert_eq!(infos[0]["Nonce"], cancel_nonce);
     client.disconnect().await.expect("disconnect");
 }
 

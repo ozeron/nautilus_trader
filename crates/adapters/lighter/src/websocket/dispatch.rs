@@ -705,6 +705,15 @@ pub(crate) enum PendingSendTxKind {
 }
 
 impl PendingSendTxKind {
+    /// A create, grouped create or modify: a write that can open or change exposure. Once the
+    /// nonce alarm is up none of these reaches the wire (cancels and other writes still do).
+    pub(crate) fn changes_exposure(&self) -> bool {
+        matches!(
+            self,
+            Self::Create { .. } | Self::CreateGroup { .. } | Self::Modify { .. }
+        )
+    }
+
     fn ioc_create(&self) -> Option<(&OrderAny, i64)> {
         let Self::Create {
             order,
@@ -1338,15 +1347,13 @@ impl Drop for LostWindow {
         }
         // Latch the alarm, close the window if still open, then release the gate, and only then
         // publish: a consumer woken by the alarm sees the claim fully ended.
-        let newly_raised = !self
-            .dispatch
-            .nonce_alarm
-            .raised
-            .swap(true, Ordering::AcqRel);
-        if !self.finished {
-            let _queue = self.dispatch.pending_sendtx.lock();
-            self.dispatch.lost_window.store(false, Ordering::Release);
-        }
+        let newly_raised = {
+            let queue = self.dispatch.pending_sendtx.lock();
+            if !self.finished {
+                self.dispatch.lost_window.store(false, Ordering::Release);
+            }
+            self.dispatch.latch_nonce_alarm(&queue)
+        };
         self.gate = None;
         if newly_raised {
             self.dispatch
@@ -1603,6 +1610,31 @@ impl WsDispatchState {
     /// a late venue ACK to the next-head. In normal operation ACKs arrive in
     /// milliseconds; sustained queue growth indicates a stuck WS read loop.
     pub(crate) fn enqueue_pending_sendtx(&self, pending: PendingSendTx) {
+        if self.enqueue_sendtx(pending, false).is_err() {
+            unreachable!("a send not checked against the nonce alarm always queues");
+        }
+    }
+
+    /// Queues a create, grouped create or modify at the wire boundary, unless the nonce alarm is
+    /// up: `Err` hands it back unqueued, and the caller must not write it. The final check and
+    /// the push hold the queue lock the alarm is latched under, so a write is either queued
+    /// before the alarm (one of the outstanding transactions the alarm covers) or never sent.
+    pub(crate) fn enqueue_exposure_sendtx(
+        &self,
+        pending: PendingSendTx,
+    ) -> Result<(), PendingSendTx> {
+        debug_assert!(pending.kind.changes_exposure());
+        self.enqueue_sendtx(pending, true)
+    }
+
+    fn enqueue_sendtx(
+        &self,
+        pending: PendingSendTx,
+        refuse_on_alarm: bool,
+    ) -> Result<(), PendingSendTx> {
+        if refuse_on_alarm && self.nonce_stream_ambiguous() {
+            return Err(pending);
+        }
         pending.receipt("queued");
         for (order, _) in pending.kind.creates() {
             self.mark_order_submission(&order.client_order_id(), pending.nonce);
@@ -1621,7 +1653,12 @@ impl WsDispatchState {
             modify.transaction = Some(pending.clone());
         }
 
-        self.pending_sendtx.lock().push_back(pending);
+        let mut queue = self.pending_sendtx.lock();
+        if refuse_on_alarm && self.nonce_stream_ambiguous() {
+            return Err(pending);
+        }
+        queue.push_back(pending);
+        Ok(())
     }
 
     /// Pop a pending entry only when it is the sole possible match.
@@ -1732,7 +1769,11 @@ impl WsDispatchState {
                  queued tx while a lost create is resolved or owes its answer; nonce stream \
                  ambiguous, stopping",
             );
-            self.raise_nonce_alarm();
+            if self.latch_nonce_alarm(&queue) {
+                drop(owed);
+                drop(queue);
+                self.publish_nonce_stream(SocketState::Disconnected);
+            }
         }
         (pending, window || settles_owed)
     }
@@ -1892,11 +1933,22 @@ impl WsDispatchState {
         self.nonce_alarm.raised.load(Ordering::Acquire)
     }
 
+    /// Latches the alarm under the send queue lock (see [`Self::enqueue_exposure_sendtx`]), then
+    /// publishes it once, after the lock is released.
     pub(crate) fn raise_nonce_alarm(&self) {
-        if self.nonce_alarm.raised.swap(true, Ordering::AcqRel) {
-            return;
+        let newly_raised = {
+            let queue = self.pending_sendtx.lock();
+            self.latch_nonce_alarm(&queue)
+        };
+        if newly_raised {
+            self.publish_nonce_stream(SocketState::Disconnected);
         }
-        self.publish_nonce_stream(SocketState::Disconnected);
+    }
+
+    /// Latches the alarm; the caller holds the send queue lock. True when newly raised: the
+    /// caller publishes it after releasing the lock.
+    fn latch_nonce_alarm(&self, _queue: &VecDeque<PendingSendTx>) -> bool {
+        !self.nonce_alarm.raised.swap(true, Ordering::AcqRel)
     }
 
     pub(crate) fn release_pending_nonce(&self, api_key_index: u8, nonce: i64, tx_hash: &str) {
@@ -7146,6 +7198,24 @@ mod tests {
     /// stream is marked ready for the create's connection before the gate is released. Not while
     /// a queued tx on the key still holds a nonce at or above the resumed one, and an unfinished
     /// claim never marks it.
+    /// Once the alarm is latched, a create reaching the queue is handed back unqueued; a
+    /// non-exposure write still queues.
+    #[rstest]
+    fn the_nonce_alarm_refuses_exposure_writes_at_the_queue() {
+        let state = WsDispatchState::new();
+        state
+            .enqueue_exposure_sendtx(stub_pending_create("BEFORE", 1, 0))
+            .unwrap();
+        state.raise_nonce_alarm();
+        let refused = state
+            .enqueue_exposure_sendtx(stub_pending_create("AFTER", 2, 0))
+            .unwrap_err();
+        assert_eq!(refused.nonce, 2);
+        state.enqueue_pending_sendtx(stub_pending_other(3, 0));
+        let queued: Vec<i64> = state.pending_sendtx.lock().iter().map(|p| p.nonce).collect();
+        assert_eq!(queued, vec![1, 3]);
+    }
+
     #[rstest]
     fn a_finished_window_marks_the_nonce_stream_ready() {
         const UNAVAILABLE: u64 = u64::MAX;
