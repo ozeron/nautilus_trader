@@ -1357,7 +1357,8 @@ impl Drop for LostWindow {
 
 /// The endpoint on which the client reports the nonce stream: `Connected` once a lost create is
 /// resolved and the stream resumes, `Disconnected` for the nonce alarm (never followed by
-/// `Connected`). CR005's exec guard resumes on the first and stops the session on the second.
+/// `Connected`; from then on creates and modifies are refused, cancels still sign). CR005's exec
+/// guard stops the session on the alarm and never resumes it.
 pub(crate) const NONCE_STREAM_ENDPOINT: &str = "lighter-nonce-stream";
 
 /// The nonce stream is ambiguous when an answer cannot be attributed by hash in the lost-create

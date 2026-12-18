@@ -2660,6 +2660,7 @@ impl LighterExecutionClient {
         credential: &Credential,
     ) -> anyhow::Result<PreparedModifyOrder> {
         let plan = self.prepare_modify_order_plan(cmd)?;
+        refuse_on_nonce_alarm(&self.dispatch, "modify")?;
         let context = self.fanout_dispatch_context(credential)?;
         let signer = credential.tx_signer()?;
         let reserved = self.build_tx_context(credential)?;
@@ -3853,6 +3854,7 @@ impl FanoutDispatchContext {
             BatchOrderPlan::Create(plan) => self.sign_create_order(plan).map(PreparedBatchTx::from),
             BatchOrderPlan::CreateGroup(plan) => self.sign_create_group(plan),
             BatchOrderPlan::Modify(plan) => {
+                refuse_on_nonce_alarm(&self.dispatch, "modify")?;
                 let signer = self.credential.tx_signer()?;
                 let reserved = self.build_tx_context()?;
                 self.sign_modify_order(plan, reserved, signer)
@@ -4019,6 +4021,7 @@ impl FanoutDispatchContext {
     }
 
     fn sign_create_order(&self, plan: &CreateOrderPlan) -> anyhow::Result<PreparedCreateOrder> {
+        refuse_on_nonce_alarm(&self.dispatch, "create")?;
         self.validate_day_expiry(plan)?;
         let signer = self.credential.tx_signer()?;
         let cloid = plan.order.client_order_id();
@@ -4083,6 +4086,7 @@ impl FanoutDispatchContext {
     }
 
     fn sign_create_group(&self, plan: &CreateGroupPlan) -> anyhow::Result<PreparedBatchTx> {
+        refuse_on_nonce_alarm(&self.dispatch, "create")?;
         for leg in &plan.orders {
             self.validate_day_expiry(leg)?;
         }
@@ -9975,6 +9979,20 @@ fn refuse_in_lost_window(dispatch: &WsDispatchState) -> anyhow::Result<()> {
         !dispatch.lost_window_open(),
         "{LIGHTER_LOST_CREATE_WINDOW}: a lost create is being resolved; no command signs until \
          it ends",
+    );
+    Ok(())
+}
+
+pub(crate) const LIGHTER_NONCE_ALARM: &str = "LIGHTER_NONCE_ALARM";
+
+/// Once the nonce alarm is latched the client no longer knows which nonces the venue will apply,
+/// so nothing that opens or changes exposure signs again: a create or modify is refused here,
+/// before it reserves a nonce, and the command is denied. Cancels still sign (the session's exit
+/// needs them), and an unanswered IOC create keeps its receipt probe, which only reads.
+fn refuse_on_nonce_alarm(dispatch: &WsDispatchState, kind: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !dispatch.nonce_stream_ambiguous(),
+        "{LIGHTER_NONCE_ALARM}: the nonce stream is ambiguous; no {kind} signs, cancels only",
     );
     Ok(())
 }
@@ -16487,6 +16505,92 @@ mod tests {
             assert_eq!(client.dispatch.cloid_map.len(), 0);
             assert_nonce_reusable(&client.dispatch);
         }
+    }
+
+    #[rstest]
+    fn nonce_alarm_refuses_creates_and_modifies_but_signs_cancels() {
+        let (client, cache, _rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let order = test_limit_order(&mut factory, instrument_id, "O-ALARM");
+        let create = client.prepare_create_order_plan(&order, None).unwrap();
+        let group = client
+            .prepare_create_group_plan(
+                &test_native_group(instrument_id, LighterGroupingType::OneCancelsTheOther),
+                None,
+            )
+            .unwrap();
+        let modify = BatchOrderPlan::Modify(ModifyOrderPlan {
+            command_id: UUID4::new(),
+            client_order_id: ClientOrderId::from("O-ALARM-MODIFY"),
+            strategy_id: strategy_id(),
+            instrument_id,
+            venue_order_id: Some(VenueOrderId::from("123")),
+            market_index: TEST_MARKET_INDEX,
+            venue_index: 123,
+            base_amount: 1_000,
+            price: 238_000,
+            trigger_price: 0,
+            order_version: None,
+        });
+        let cancel = CancelOrderPlan {
+            command_id: Some(UUID4::new()),
+            client_order_id: ClientOrderId::from("O-ALARM-CANCEL"),
+            strategy_id: strategy_id(),
+            instrument_id,
+            venue_order_id: Some(VenueOrderId::from("123")),
+            market_index: TEST_MARKET_INDEX,
+            venue_index: 123,
+        };
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+
+        client.dispatch.raise_nonce_alarm();
+
+        let refused = [
+            context.sign_create_order(&create).err().unwrap(),
+            context.sign_create_group(&group).err().unwrap(),
+            context.sign_batch_plan(&modify).err().unwrap(),
+        ];
+        for error in refused {
+            assert!(error.to_string().starts_with(LIGHTER_NONCE_ALARM), "{error:#}");
+        }
+        // Refused before any identity or nonce is taken.
+        assert_eq!(client.dispatch.cloid_map.len(), 0);
+        assert_nonce_reusable(&client.dispatch);
+        // The exit still cancels.
+        context.sign_cancel_order(&cancel).unwrap();
+    }
+
+    #[tokio::test]
+    async fn submit_order_after_the_nonce_alarm_is_denied() {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let order = test_limit_order(&mut factory, instrument_id, "O-ALARM-SUBMIT");
+        cache_order(&cache, order.clone());
+        client.dispatch.raise_nonce_alarm();
+
+        let command = SubmitOrder::from_order(
+            &order,
+            trader_id(),
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        );
+        client.submit_order(command).unwrap();
+
+        match recv_order_event(&mut rx).await {
+            OrderEventAny::Denied(event) => {
+                assert_eq!(event.client_order_id, order.client_order_id());
+                assert!(event.reason.contains(LIGHTER_NONCE_ALARM), "{}", event.reason);
+            }
+            event => panic!("expected denied event, was {event:?}"),
+        }
+        assert_eq!(client.dispatch.cloid_map.len(), 0);
+        assert_nonce_reusable(&client.dispatch);
     }
 
     #[tokio::test]
