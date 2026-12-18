@@ -64,14 +64,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `lto`: the release profile is fat LTO (upstream's PyPI wheels, built on 16-core
+        # runners). On hosted runners fat LTO of nautilus-pyo3 fits x86_64 (16 GB + swap) but
+        # kills the aarch64 runner (run 50192504389) and crawls on macOS (7 GB), so those two
+        # use thin LTO, as upstream's own hosted macOS nightly wheels do.
         include:
           # glibc 2.35 host: maturin tags the wheel manylinux_2_34, as upstream's PyPI wheels.
           - name: linux-x86_64
             os: ubuntu-22.04
+            lto: fat
           - name: linux-aarch64
             os: ubuntu-22.04-arm
+            lto: thin
           - name: macos-arm64
             os: macos-15
+            lto: thin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 330
     defaults:
@@ -128,6 +135,8 @@ jobs:
 
       - name: Build wheel
         working-directory: ${{ env.PACKAGE_DIR }}
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
         run: |
           start=$(date +%s)
           bash ../scripts/package-version.sh --check > /dev/null
@@ -139,8 +148,8 @@ jobs:
 
       - name: Record build time
         run: |
-          echo "${{ matrix.name }} build_seconds=${BUILD_SECONDS}" | tee dist/build-time-${{ matrix.name }}.txt
-          echo "${{ matrix.name }}: maturin build ${BUILD_SECONDS}s" >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ matrix.name }} lto=${{ matrix.lto }} build_seconds=${BUILD_SECONDS}" | tee dist/build-time-${{ matrix.name }}.txt
+          echo "${{ matrix.name }}: ${{ matrix.lto }} LTO, maturin build ${BUILD_SECONDS}s" >> "$GITHUB_STEP_SUMMARY"
 
       # Upload before the smoke test so a test failure keeps the build for diagnosis; publish
       # still needs every build job (smoke test included) to succeed.
@@ -217,7 +226,7 @@ jobs:
             cat SHA256SUMS
             echo '```'
             echo
-            echo 'Build times (maturin build, seconds):'
+            echo 'LTO mode and build times (maturin build, seconds):'
             echo '```'
             cat build-times.txt
             echo '```'
