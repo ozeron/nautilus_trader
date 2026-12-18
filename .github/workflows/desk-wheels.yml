@@ -4,9 +4,11 @@
 # name with the PyPI release of the same base version. Releases are write-once: a rerun for a
 # commit that already has a release fails instead of replacing assets consumers have hashed.
 #
-# - Tag push `desk-*`: builds the tagged commit (it must contain this file).
+# Release a new desk commit (one step; the commit must contain this file, i.e. sit on `desk`):
+#   git tag "desk-$(git rev-parse --short=12 HEAD)" HEAD && git push fork "desk-$(git rev-parse --short=12 HEAD)"
+# The tag must be exactly `desk-<first 12 hex of the tagged commit>`; any other name fails the run.
 # - workflow_dispatch with `sha`: builds that commit with this workflow from the dispatched ref,
-#   so a commit older than this file (e.g. a pinned NT_FORK_SHA) can be released unchanged.
+#   so a commit older than this file (desk-afa290827789, the first release) can be released.
 name: desk-wheels
 
 on:
@@ -51,8 +53,8 @@ jobs:
             echo "::error::sha must be a full 40-hex commit, got '$sha'"; exit 1
           fi
           tag="desk-${sha:0:12}"
-          if [[ "$REF_TYPE" == tag && "$REF_NAME" != "$tag" && -z "$INPUT_SHA" ]]; then
-            echo "::notice::tag $REF_NAME builds $sha; release tag is $tag"
+          if [[ "$REF_TYPE" == tag && "$REF_NAME" != "$tag" ]]; then
+            echo "::error::tag $REF_NAME points at $sha; release tags are named $tag"; exit 1
           fi
           printf 'sha=%s\nsha12=%s\ntag=%s\n' "$sha" "${sha:0:12}" "$tag" >> "$GITHUB_OUTPUT"
 
