@@ -4502,7 +4502,7 @@ impl FanoutDispatchContext {
         }
     }
 
-    async fn send_batch_group(&self, mut group: Vec<PreparedBatchTx>) -> String {
+    async fn send_batch_group(&self, group: Vec<PreparedBatchTx>) -> String {
         let connection_epoch = group[0].send_reservation.connection_epoch;
         let id = format!("{TX_BATCH_ID_PREFIX}{}", group[0].pending.tx_hash);
         group[0].send_reservation.wait_for_turn().await;
