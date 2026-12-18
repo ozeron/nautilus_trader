@@ -135,12 +135,30 @@ jobs:
           echo "BUILD_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
           ls -l ../dist
 
+      - name: Record build time
+        run: |
+          echo "${{ matrix.name }} build_seconds=${BUILD_SECONDS}" | tee dist/build-time-${{ matrix.name }}.txt
+          echo "${{ matrix.name }}: maturin build ${BUILD_SECONDS}s" >> "$GITHUB_STEP_SUMMARY"
+
+      # Upload before the smoke test so a test failure keeps the build for diagnosis; publish
+      # still needs every build job (smoke test included) to succeed.
+      - name: Upload wheel
+        # https://github.com/actions/upload-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
       - name: Smoke test the wheel
         env:
           SHA12: ${{ needs.plan.outputs.sha12 }}
         run: |
           uv venv --python "$UV_PYTHON" /tmp/smoke
-          VIRTUAL_ENV=/tmp/smoke uv pip install --no-deps dist/*.whl
+          # UV_PYTHON (set by common-setup) outranks VIRTUAL_ENV: name the target explicitly.
+          uv pip install --python /tmp/smoke/bin/python --no-deps dist/*.whl
           cd /tmp
           /tmp/smoke/bin/python - <<'PY'
           import os
@@ -148,6 +166,7 @@ jobs:
           from nautilus_trader.adapters.lighter import LighterExecutionClientConfig
           from nautilus_trader.model import AccountId
 
+          assert nautilus_trader.__file__.startswith("/tmp/smoke/"), nautilus_trader.__file__
           want = "+desk." + os.environ["SHA12"]
           assert nautilus_trader.__version__.endswith(want), nautilus_trader.__version__
           config = LighterExecutionClientConfig(
@@ -156,20 +175,6 @@ jobs:
           assert config.cancel_quota_per_min == 4000
           print("smoke ok", nautilus_trader.__version__)
           PY
-
-      - name: Record build time
-        run: |
-          echo "${{ matrix.name }} build_seconds=${BUILD_SECONDS}" | tee dist/build-time-${{ matrix.name }}.txt
-          echo "${{ matrix.name }}: maturin build ${BUILD_SECONDS}s" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload wheel
-        # https://github.com/actions/upload-artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheel-${{ matrix.name }}
-          path: dist/
-          if-no-files-found: error
-          retention-days: 7
 
   publish:
     needs: [plan, build]
