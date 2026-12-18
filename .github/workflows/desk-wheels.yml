@@ -177,7 +177,10 @@ jobs:
           from nautilus_trader.adapters.lighter import LighterExecutionClientConfig
           from nautilus_trader.model import AccountId
 
-          assert nautilus_trader.__file__.startswith("/tmp/smoke/"), nautilus_trader.__file__
+          # realpath: macOS /tmp is a symlink to /private/tmp (run 50209753320).
+          assert os.path.realpath(nautilus_trader.__file__).startswith(
+              os.path.realpath("/tmp/smoke") + "/"
+          ), nautilus_trader.__file__
           want = "+desk." + os.environ["SHA12"]
           assert nautilus_trader.__version__.endswith(want), nautilus_trader.__version__
           config = LighterExecutionClientConfig(
