@@ -1372,6 +1372,13 @@ impl Drop for LostWindow {
 /// guard stops the session on the alarm and never resumes it.
 pub(crate) const NONCE_STREAM_ENDPOINT: &str = "lighter-nonce-stream";
 
+/// The endpoint on which the client reports fills it could not recover: `Disconnected` when a
+/// terminal order is released with less filled quantity reported than the venue states
+/// (terminal fill recovery exhausted). Never followed by `Connected`. The position the engine
+/// holds can then agree with the venue while fills (and their PnL) are missing, so a strategy
+/// that bounds its loss from fills must stop: CR005's exec guard fails the session closed.
+pub(crate) const FILL_RECOVERY_ENDPOINT: &str = "lighter-fill-recovery";
+
 /// The nonce stream is ambiguous when an answer cannot be attributed by hash in the lost-create
 /// window or while a resolved lost create still owes its answer, or when a resolution ends
 /// unfinished: the client no longer knows which nonces the venue will apply. From then on no
@@ -1942,7 +1949,8 @@ impl WsDispatchState {
             .count()
     }
 
-    /// Where the nonce stream is reported (the client's system event sender, if any).
+    /// Where the nonce stream and unrecovered fills are reported (the client's system event
+    /// sender, if any).
     pub(crate) fn arm_nonce_alarm(
         &self,
         sender: Option<EventSender<SystemEvent>>,
@@ -1953,19 +1961,28 @@ impl WsDispatchState {
     }
 
     fn publish_nonce_stream(&self, state: SocketState) {
+        self.publish_socket_state(NONCE_STREAM_ENDPOINT, state);
+    }
+
+    /// Reports fills lost for good on [`FILL_RECOVERY_ENDPOINT`] (see there).
+    pub(crate) fn report_unrecovered_fills(&self) {
+        self.publish_socket_state(FILL_RECOVERY_ENDPOINT, SocketState::Disconnected);
+    }
+
+    fn publish_socket_state(&self, endpoint: &str, state: SocketState) {
         match &*self.nonce_alarm.sender.lock() {
             Some((sender, client_id, venue)) => {
                 let change = SocketStateChange::new(
                     client_id.clone(),
                     Some(venue.clone()),
-                    ustr::Ustr::from(NONCE_STREAM_ENDPOINT),
+                    ustr::Ustr::from(endpoint),
                     state,
                 );
                 if let Err(e) = sender.send(SystemEvent::SocketState(change)) {
-                    log::error!("Failed to publish the Lighter nonce stream {state:?}: {e}");
+                    log::error!("Failed to publish Lighter {endpoint} {state:?}: {e}");
                 }
             }
-            None => log::error!("Lighter nonce stream {state:?} has no system event sender"),
+            None => log::error!("Lighter {endpoint} {state:?} has no system event sender"),
         }
     }
 

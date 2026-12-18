@@ -13336,6 +13336,7 @@ fn publish_terminal(
             "Lighter terminal fill recovery exhausted for {cloid}, venue_order_id={}, missing quantity={missing_qty}; releasing terminal for reconciliation",
             terminal.order.order_id,
         );
+        dispatch.report_unrecovered_fills();
     }
 
     match terminal.event {
@@ -14172,7 +14173,10 @@ mod tests {
         clock::{Clock, VirtualClock},
         factories::OrderFactory,
         live::runner::replace_exec_event_sender,
-        messages::{ExecutionEvent, ExecutionReport as EngineExecutionReport},
+        messages::{
+            ExecutionEvent, ExecutionReport as EngineExecutionReport, SystemEvent,
+            system::SocketState,
+        },
         msgbus::{publish_instrument, switchboard::get_instrument_topic},
         testing::wait_until_async,
     };
@@ -32118,6 +32122,12 @@ mod tests {
         #[case] foreign_order: bool,
     ) {
         let mut rig = dispatcher_rig("TERMINAL-RECOVERY");
+        let (system_tx, mut system_rx) = tokio::sync::mpsc::unbounded_channel();
+        rig.dispatch.arm_nonce_alarm(
+            Some(nautilus_common::live::sender::EventSender::from(system_tx)),
+            client_id(),
+            *LIGHTER_VENUE,
+        );
         register_identity(&rig);
         rig.dispatch.mark_accepted_emitted(rig.cloid);
         let mut order = dispatcher_test_order(&rig, LighterOrderStatus::CanceledNotEnoughLiquidity);
@@ -32205,6 +32215,23 @@ mod tests {
         recover_terminals(&context, true).await;
         assert!(drain_events(&mut rig.rx).is_empty());
         assert_eq!(hits.load(Ordering::Relaxed), attempts);
+
+        // The released terminal lacks its fill: the strategy hears it on the alarm endpoint.
+        let alarms = std::iter::from_fn(|| system_rx.try_recv().ok())
+            .map(|event| {
+                let SystemEvent::SocketState(change) = event;
+                (change.endpoint.to_string(), change.state)
+            })
+            .collect::<Vec<_>>();
+        let expected = if recovered {
+            Vec::new()
+        } else {
+            vec![(
+                crate::websocket::dispatch::FILL_RECOVERY_ENDPOINT.to_string(),
+                SocketState::Disconnected,
+            )]
+        };
+        assert_eq!(alarms, expected, "unrecovered fills must raise the fill alarm");
         server.abort();
         let _ = server.await;
     }
