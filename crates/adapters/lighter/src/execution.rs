@@ -2574,18 +2574,7 @@ impl LighterExecutionClient {
                 tx_hash,
             };
 
-            if let Err(refused) = dispatch.enqueue_exposure_sendtx(pending.clone()) {
-                refuse_unsent_after_nonce_alarm(
-                    &dispatch,
-                    &credential,
-                    &emitter,
-                    &refused,
-                    send_reservation.allocation,
-                    clock.get_time_ns(),
-                );
-                send_reservation.release();
-                return Ok(());
-            }
+            dispatch.enqueue_pending_sendtx(pending.clone());
             spawn_order_probe(&pending, probe_context, false);
 
             if let Err(e) = ws_client
@@ -2594,6 +2583,7 @@ impl LighterExecutionClient {
                     tx_info,
                     Some(&pending.tx_hash),
                     connection_epoch,
+                    Some(dispatch.wire_gate(api_key_index, nonce, 1, true)),
                 )
                 .await
             {
@@ -2966,6 +2956,7 @@ impl LighterExecutionClient {
                     tx_info,
                     Some(&captured_tx_hash),
                     connection_epoch,
+                    Some(dispatch.wire_gate(captured_api_key_index, captured_nonce, 1, false)),
                 )
                 .await
             {
@@ -3480,6 +3471,8 @@ struct PreparedCancelOrder {
     strategy_id: StrategyId,
     instrument_id: InstrumentId,
     venue_order_id: Option<VenueOrderId>,
+    // Kept to sign it again lower down (see `WsDispatchState::unsent_floor_below`).
+    tx: CancelOrderTxInfo,
     tx_info: Box<serde_json::value::RawValue>,
     nonce: i64,
     api_key_index: u8,
@@ -3629,6 +3622,7 @@ impl FanoutDispatchContext {
         let tx_rate_limiter = self.tx_rate_limiter.clone();
         let limiter_waits = self.limiter_waits.clone();
         let dispatched_hash = tx_hash.clone();
+        let chain_id = self.chain_id;
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
         self.pending_tasks
@@ -3659,6 +3653,35 @@ impl FanoutDispatchContext {
                     }
                 }
 
+                // Above nonces the wire gate refused, it is signed down onto them (see
+                // `WsDispatchState::unsent_floor_below`); should signing fail it goes as signed,
+                // logged, and the venue refuses it for the gap.
+                let (tx_info, dispatched_hash, context) = match dispatch
+                    .unsent_floor_below(context.api_key_index, context.nonce)
+                {
+                    None => (tx_info, dispatched_hash, context),
+                    Some(floor) => {
+                        let mut tx = tx;
+                        match sign_cancel_all_at(&credential, chain_id, &mut tx, floor) {
+                            Ok((tx_info, tx_hash)) => {
+                                log::warn!(
+                                    "LIGHTER_TX stage=resigned kind=cancel_all key={} nonce={}->{floor} hash={tx_hash}",
+                                    context.api_key_index,
+                                    context.nonce,
+                                );
+                                (tx_info, tx_hash, tx.context)
+                            }
+                            Err(e) => {
+                                log::error!(
+                                    "Lighter account cancellation could not be signed onto unsent nonce {floor}: {e:#}; it goes at its own nonce {} behind the gap",
+                                    context.nonce,
+                                );
+                                (tx_info, dispatched_hash, context)
+                            }
+                        }
+                    }
+                };
+
                 dispatch.enqueue_pending_sendtx(PendingSendTx {
                     batch_id: None,
                     connection_epoch,
@@ -3677,6 +3700,7 @@ impl FanoutDispatchContext {
                     tx_info,
                     Some(&dispatched_hash),
                     connection_epoch,
+                    Some(dispatch.wire_gate(context.api_key_index, context.nonce, 1, false)),
                 ).await;
                 tx_write_receipt(
                     &response,
@@ -3703,11 +3727,12 @@ impl FanoutDispatchContext {
                 }
 
                 send_reservation.release();
-                let _ = response_tx.send(response);
+                let _ = response_tx.send((response, dispatched_hash, context));
             })
             .context("failed to spawn Lighter account cancellation")?;
 
-        let response = response_rx.await.with_context(|| {
+        // The hash and nonce it was written with: signed down onto an unsent nonce they changed.
+        let (response, tx_hash, context) = response_rx.await.with_context(|| {
             format!("Lighter account cancellation transaction {tx_hash} dispatch outcome unknown after session shutdown")
         })?;
 
@@ -4177,6 +4202,7 @@ impl FanoutDispatchContext {
                 tx_hash,
             },
             send_reservation: reserved.send_reservation,
+            cancel: None,
         })
     }
 
@@ -4205,7 +4231,7 @@ impl FanoutDispatchContext {
         log::debug!("Lighter submit_order: queueing CreateOrder tx for {client_order_id}");
         send_reservation.wait_for_turn().await;
         await_tx_quota_counted(&self.tx_rate_limiter, &self.limiter_waits).await;
-        if let Err(refused) = self.dispatch.enqueue_exposure_sendtx(PendingSendTx {
+        self.dispatch.enqueue_pending_sendtx(PendingSendTx {
             batch_id: None,
             connection_epoch,
             kind: PendingSendTxKind::Create {
@@ -4218,18 +4244,7 @@ impl FanoutDispatchContext {
             nonce_allocation_id: send_reservation.allocation.id,
             api_key_index,
             tx_hash: tx_hash.clone(),
-        }) {
-            refuse_unsent_after_nonce_alarm(
-                &self.dispatch,
-                &self.credential,
-                &self.emitter,
-                &refused,
-                send_reservation.allocation,
-                self.clock.get_time_ns(),
-            );
-            send_reservation.release();
-            return;
-        }
+        });
 
         let written = self
             .ws_client
@@ -4238,6 +4253,7 @@ impl FanoutDispatchContext {
                 tx_info,
                 Some(&tx_hash),
                 connection_epoch,
+                Some(self.dispatch.wire_gate(api_key_index, nonce, 1, true)),
             )
             .await;
         tx_write_receipt(
@@ -4411,12 +4427,73 @@ impl FanoutDispatchContext {
             strategy_id: plan.strategy_id,
             instrument_id: plan.instrument_id,
             venue_order_id: plan.venue_order_id,
+            tx,
             tx_info,
             nonce,
             api_key_index,
             tx_hash: signed.tx_hash_hex(),
             send_reservation,
         })
+    }
+
+    /// Signs a cancel down onto `floor`, a nonce the wire gate proved unused below its own (see
+    /// [`WsDispatchState::unsent_floor_below`]). Should signing fail, it goes at its own nonce,
+    /// logged, and the venue refuses it for the gap.
+    fn sign_cancel_down(&self, prepared: &mut PreparedCancelOrder, floor: i64) {
+        let mut tx = prepared.tx;
+        match sign_cancel_at(&self.credential, self.chain_id, &mut tx, floor) {
+            Ok((tx_info, tx_hash)) => {
+                log::warn!(
+                    "LIGHTER_TX stage=resigned kind=cancel orders={} key={} nonce={}->{floor} \
+                     hash={tx_hash}",
+                    prepared.client_order_id,
+                    prepared.api_key_index,
+                    prepared.nonce,
+                );
+                prepared.tx = tx;
+                prepared.tx_info = tx_info;
+                prepared.nonce = floor;
+                prepared.tx_hash = tx_hash;
+            }
+            Err(e) => log::error!(
+                "Lighter cancel for {} could not be signed onto unsent nonce {floor}: {e:#}; it \
+                 goes at its own nonce {} behind the gap",
+                prepared.client_order_id,
+                prepared.nonce,
+            ),
+        }
+    }
+
+    /// [`Self::sign_cancel_down`] for a cancel-only batch group, onto `floor..`, all or nothing.
+    fn sign_batch_cancels_down(&self, group: &mut [PreparedBatchTx], floor: i64) {
+        let mut signed = Vec::with_capacity(group.len());
+        for (nonce, prepared) in (floor..).zip(group.iter()) {
+            let mut tx = prepared.cancel.expect("a cancel-only group");
+            match sign_cancel_at(&self.credential, self.chain_id, &mut tx, nonce) {
+                Ok((tx_info, tx_hash)) => signed.push((tx, tx_info, tx_hash)),
+                Err(e) => {
+                    log::error!(
+                        "Lighter batch cancels could not be signed onto unsent nonces from \
+                         {floor}: {e:#}; they go at their own nonces behind the gap",
+                    );
+                    return;
+                }
+            }
+        }
+        for (prepared, (tx, tx_info, tx_hash)) in group.iter_mut().zip(signed) {
+            let (_, orders) = prepared.pending.kind.receipt_orders();
+            log::warn!(
+                "LIGHTER_TX stage=resigned kind=cancel orders={orders} key={} nonce={}->{} \
+                 hash={tx_hash}",
+                prepared.pending.api_key_index,
+                prepared.pending.nonce,
+                tx.context.nonce,
+            );
+            prepared.cancel = Some(tx);
+            prepared.tx_info = tx_info;
+            prepared.pending.nonce = tx.context.nonce;
+            prepared.pending.tx_hash = tx_hash;
+        }
     }
 
     async fn send_cancel_order(
@@ -4427,6 +4504,12 @@ impl FanoutDispatchContext {
         let connection_epoch = prepared.send_reservation.connection_epoch;
         prepared.send_reservation.wait_for_turn().await;
         await_cancel_quota_counted(&self.cancel_rate_limiter, &self.limiter_waits).await;
+        if let Some(floor) = self
+            .dispatch
+            .unsent_floor_below(prepared.api_key_index, prepared.nonce)
+        {
+            self.sign_cancel_down(&mut prepared, floor);
+        }
         self.enqueue_cancel_order(&prepared, emit_cancel_rejected);
         let result = self
             .ws_client
@@ -4435,6 +4518,10 @@ impl FanoutDispatchContext {
                 prepared.tx_info.clone(),
                 Some(&prepared.tx_hash),
                 connection_epoch,
+                Some(
+                    self.dispatch
+                        .wire_gate(prepared.api_key_index, prepared.nonce, 1, false),
+                ),
             )
             .await;
         tx_write_receipt(
@@ -4502,115 +4589,128 @@ impl FanoutDispatchContext {
         }
     }
 
-    async fn send_batch_group(&self, group: Vec<PreparedBatchTx>) -> String {
+    async fn send_batch_group(&self, mut group: Vec<PreparedBatchTx>) -> String {
         let connection_epoch = group[0].send_reservation.connection_epoch;
-        let id = format!("{TX_BATCH_ID_PREFIX}{}", group[0].pending.tx_hash);
+        let api_key_index = group[0].pending.api_key_index;
         group[0].send_reservation.wait_for_turn().await;
         await_tx_quota_counted(&self.tx_rate_limiter, &self.limiter_waits).await;
 
-        // Queue each entry at the wire boundary; a create or modify meeting the nonce alarm is
-        // refused here and left out of the message (cancels still go).
-        let now = self.clock.get_time_ns();
-        let mut queued = Vec::with_capacity(group.len());
-        for mut prepared in group {
-            prepared.pending.batch_id = Some(id.clone());
-            prepared.pending.submitted_at = now;
-            if self.enqueue_batch_tx(&prepared) {
-                queued.push(prepared);
-            } else {
-                refuse_unsent_after_nonce_alarm(
-                    &self.dispatch,
-                    &self.credential,
-                    &self.emitter,
-                    &prepared.pending,
-                    prepared.send_reservation.allocation,
-                    now,
+        loop {
+            // A cancel-only group above nonces the wire gate refused is signed down onto them; a
+            // group with a create or modify meets the gate as it is.
+            if group.iter().all(|prepared| prepared.cancel.is_some())
+                && let Some(floor) = self
+                    .dispatch
+                    .unsent_floor_below(api_key_index, group[0].pending.nonce)
+            {
+                self.sign_batch_cancels_down(&mut group, floor);
+            }
+
+            let id = format!("{TX_BATCH_ID_PREFIX}{}", group[0].pending.tx_hash);
+            let data = crate::websocket::messages::LighterWsSendTxBatch {
+                id: id.clone(),
+                tx_types: serde_json::to_string(
+                    &group
+                        .iter()
+                        .map(|prepared| prepared.tx_type)
+                        .collect::<Vec<_>>(),
+                )
+                .expect("transaction types serialize"),
+                tx_infos: serde_json::to_string(
+                    &group
+                        .iter()
+                        .map(|prepared| prepared.tx_info.get())
+                        .collect::<Vec<_>>(),
+                )
+                .expect("transaction strings serialize"),
+            };
+
+            for prepared in &mut group {
+                prepared.pending.batch_id = Some(id.clone());
+                prepared.pending.submitted_at = self.clock.get_time_ns();
+                self.enqueue_batch_tx(prepared);
+            }
+
+            let gate = self.dispatch.wire_gate(
+                api_key_index,
+                group[0].pending.nonce,
+                group.len(),
+                group
+                    .iter()
+                    .any(|prepared| prepared.pending.kind.changes_exposure()),
+            );
+            let result = self
+                .ws_client
+                .send_tx_batch_on_connection(data, connection_epoch, Some(gate))
+                .await;
+            for prepared in &group {
+                let (kind, orders) = prepared.pending.kind.receipt_orders();
+                tx_write_receipt(
+                    &result,
+                    kind,
+                    &orders,
+                    prepared.pending.nonce,
+                    prepared.pending.api_key_index,
+                    &prepared.pending.tx_hash,
+                    connection_epoch,
                 );
+            }
+
+            // Refused at the socket, nothing written: the creates and modifies end as never sent
+            // (each releases its turn as it drops), and the cancels go again in a frame of their
+            // own, signed down onto the refused nonces.
+            if let Err(refused @ LighterWsError::WriteRefused(_)) = &result {
+                let mut cancels = Vec::new();
+                for prepared in group.into_iter().rev() {
+                    if prepared.cancel.is_some() {
+                        self.dispatch.remove_pending_sendtx_by_hash(
+                            connection_epoch,
+                            &prepared.pending.tx_hash,
+                        );
+                        cancels.push(prepared);
+                    } else {
+                        self.handle_batch_send_failure(&prepared, refused);
+                    }
+                }
+                if cancels.is_empty() {
+                    return id;
+                }
+                cancels.reverse();
+                group = cancels;
+                continue;
+            }
+
+            match result {
+                Ok(()) => {
+                    for prepared in &group {
+                        promote_cancel_submission(&self.dispatch, &prepared.pending);
+                    }
+                }
+                Err(e) => {
+                    for prepared in group.iter().rev() {
+                        self.handle_batch_send_failure(prepared, &e);
+                    }
+                }
+            }
+
+            for prepared in &mut group {
                 prepared.send_reservation.release();
             }
-        }
-        let mut group = queued;
-        if group.is_empty() {
+
             return id;
         }
-
-        let data = crate::websocket::messages::LighterWsSendTxBatch {
-            id: id.clone(),
-            tx_types: serde_json::to_string(
-                &group
-                    .iter()
-                    .map(|prepared| prepared.tx_type)
-                    .collect::<Vec<_>>(),
-            )
-            .expect("transaction types serialize"),
-            tx_infos: serde_json::to_string(
-                &group
-                    .iter()
-                    .map(|prepared| prepared.tx_info.get())
-                    .collect::<Vec<_>>(),
-            )
-            .expect("transaction strings serialize"),
-        };
-
-        let result = self
-            .ws_client
-            .send_tx_batch_on_connection(data, connection_epoch)
-            .await;
-        for prepared in &group {
-            let (kind, orders) = prepared.pending.kind.receipt_orders();
-            tx_write_receipt(
-                &result,
-                kind,
-                &orders,
-                prepared.pending.nonce,
-                prepared.pending.api_key_index,
-                &prepared.pending.tx_hash,
-                connection_epoch,
-            );
-        }
-
-        match result {
-            Ok(()) => {
-                for prepared in &group {
-                    promote_cancel_submission(&self.dispatch, &prepared.pending);
-                }
-            }
-            Err(e) => {
-                for prepared in group.iter().rev() {
-                    self.handle_batch_send_failure(prepared, &e);
-                }
-            }
-        }
-
-        for prepared in &mut group {
-            prepared.send_reservation.release();
-        }
-
-        id
     }
 
-    /// Queues one batch entry; false when the nonce alarm refuses a create or modify (not queued).
-    fn enqueue_batch_tx(&self, prepared: &PreparedBatchTx) -> bool {
+    fn enqueue_batch_tx(&self, prepared: &PreparedBatchTx) {
         for (order, _) in prepared.pending.kind.creates() {
             self.emitter.emit_order_submitted(order);
         }
 
-        if prepared.pending.kind.changes_exposure() {
-            if self
-                .dispatch
-                .enqueue_exposure_sendtx(prepared.pending.clone())
-                .is_err()
-            {
-                return false;
-            }
-        } else {
-            self.dispatch
-                .enqueue_pending_sendtx(prepared.pending.clone());
-        }
+        self.dispatch
+            .enqueue_pending_sendtx(prepared.pending.clone());
         if matches!(prepared.pending.kind, PendingSendTxKind::Modify { .. }) {
             spawn_order_probe(&prepared.pending, self.probe_context(), false);
         }
-        true
     }
 
     fn handle_batch_send_failure(&self, prepared: &PreparedBatchTx, error: &LighterWsError) {
@@ -4882,6 +4982,8 @@ struct PreparedBatchTx {
     tx_info: Box<serde_json::value::RawValue>,
     pending: PendingSendTx,
     send_reservation: TxSendReservation,
+    // A cancel's tx, kept to sign it again lower down; `None` for every other entry.
+    cancel: Option<CancelOrderTxInfo>,
 }
 
 impl From<PreparedCreateOrder> for PreparedBatchTx {
@@ -4904,6 +5006,7 @@ impl From<PreparedCreateOrder> for PreparedBatchTx {
                 tx_hash: prepared.tx_hash,
             },
             send_reservation: prepared.send_reservation,
+            cancel: None,
         }
     }
 }
@@ -4931,6 +5034,7 @@ impl From<PreparedModifyOrder> for PreparedBatchTx {
                 tx_hash: prepared.tx_hash,
             },
             send_reservation: prepared.send_reservation,
+            cancel: None,
         }
     }
 }
@@ -4959,6 +5063,7 @@ impl From<(PreparedCancelOrder, bool)> for PreparedBatchTx {
                 tx_hash: prepared.tx_hash,
             },
             send_reservation: prepared.send_reservation,
+            cancel: Some(prepared.tx),
         }
     }
 }
@@ -7219,6 +7324,36 @@ fn lighter_http_error_is_definite_api_rejection(error: &LighterHttpError) -> boo
     }
 }
 
+/// Signs a cancel again at `nonce`, a nonce the wire gate proved unused below its own (see
+/// [`WsDispatchState::unsent_floor_below`]). Returns its `tx_info` and hash.
+fn sign_cancel_at(
+    credential: &Credential,
+    chain_id: u32,
+    tx: &mut CancelOrderTxInfo,
+    nonce: i64,
+) -> anyhow::Result<(Box<serde_json::value::RawValue>, String)> {
+    tx.context.nonce = nonce;
+    let signed = credential.tx_signer()?.sign(&*tx, chain_id)?;
+    let tx_info = serde_json::value::RawValue::from_string(TxInfoJson::cancel_order(&*tx, &signed)?)
+        .context("failed to wrap re-signed Lighter cancel tx_info JSON")?;
+    Ok((tx_info, signed.tx_hash_hex()))
+}
+
+/// [`sign_cancel_at`] for an account cancellation.
+fn sign_cancel_all_at(
+    credential: &Credential,
+    chain_id: u32,
+    tx: &mut CancelAllOrdersTxInfo,
+    nonce: i64,
+) -> anyhow::Result<(Box<serde_json::value::RawValue>, String)> {
+    tx.context.nonce = nonce;
+    let signed = credential.tx_signer()?.sign(&*tx, chain_id)?;
+    let tx_info =
+        serde_json::value::RawValue::from_string(TxInfoJson::cancel_all_orders(&*tx, &signed)?)
+            .context("failed to wrap re-signed Lighter account cancellation JSON")?;
+    Ok((tx_info, signed.tx_hash_hex()))
+}
+
 fn rollback_tx_dispatch(
     dispatch: &WsDispatchState,
     credential: &Credential,
@@ -7317,7 +7452,8 @@ fn classify_lighter_ws_command_failure(action: &str, error: &LighterWsError) -> 
             | SendError::ConnectionChanged,
         )
         | LighterWsError::Authentication(_)
-        | LighterWsError::Client(_) => CommandFailure::not_sent(reason),
+        | LighterWsError::Client(_)
+        | LighterWsError::WriteRefused(_) => CommandFailure::not_sent(reason),
     }
 }
 
@@ -10049,45 +10185,6 @@ fn refuse_on_nonce_alarm(dispatch: &WsDispatchState, kind: &str) -> anyhow::Resu
         "{LIGHTER_NONCE_ALARM}: the nonce stream is ambiguous; no {kind} signs, cancels only",
     );
     Ok(())
-}
-
-/// A create, grouped create or modify signed before the nonce alarm reached the wire boundary
-/// after it ([`WsDispatchState::enqueue_exposure_sendtx`] handed it back): it is never written.
-/// Its nonce and order identities go back and the command ends as never sent (`OrderRejected`
-/// after `OrderSubmitted`, a modify denial).
-fn refuse_unsent_after_nonce_alarm(
-    dispatch: &WsDispatchState,
-    credential: &Credential,
-    emitter: &ExecutionEventEmitter,
-    pending: &PendingSendTx,
-    allocation: NonceAllocation,
-    now: UnixNanos,
-) {
-    let reason = format!(
-        "{LIGHTER_NONCE_ALARM}: the nonce stream is ambiguous; the queued write was not sent"
-    );
-    log::error!(
-        "{reason}: tx_hash={} nonce={} api_key_index={}",
-        pending.tx_hash,
-        pending.nonce,
-        pending.api_key_index,
-    );
-    for (order, client_order_index) in pending.kind.creates() {
-        dispatch.forget_cloid(client_order_index);
-        dispatch.forget_order_identity(&order.client_order_id());
-        emitter.emit_order_rejected(order, &reason, now, false);
-    }
-    if matches!(pending.kind, PendingSendTxKind::Modify { .. }) {
-        reject_modify_order(
-            dispatch,
-            emitter,
-            pending,
-            &CommandFailure::NotSent(reason),
-            now,
-            false,
-        );
-    }
-    rollback_tx_dispatch(dispatch, credential, allocation);
 }
 
 /// A signed create with no venue answer, claimed for resolution: the order, its signed nonce,

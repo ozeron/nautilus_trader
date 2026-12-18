@@ -41,4 +41,7 @@ pub enum LighterWsError {
     /// before reporting whether it queued the frame to the network writer.
     #[error("sendTx outcome unknown: {0}")]
     SendTxOutcomeUnknown(String),
+    /// The client's wire gate refused the frame at the socket: nothing was written.
+    #[error("sendTx refused before the write: {0}")]
+    WriteRefused(String),
 }

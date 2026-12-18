@@ -123,6 +123,21 @@ pub fn channel_epoch_message_handler() -> (
     (handler, rx)
 }
 
+/// Decides on the writer task, immediately before an ownership-bound message is written, whether
+/// it may go: the last point before its bytes reach the socket. `false` writes nothing, and the
+/// sender gets [`GatedWrite::Refused`], a definite unsent result. Runs once per message, after the
+/// connection-ownership check, on the writer task: keep it short and non-blocking.
+pub type WriteGate = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The outcome of a gated send that did not fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatedWrite {
+    /// The gate allowed the message and it was written.
+    Written,
+    /// The gate refused the message; nothing was written.
+    Refused,
+}
+
 /// A command processed by the WebSocket writer task.
 pub(crate) enum WriterCommand {
     /// Replaces the writer after reconnection.
@@ -136,6 +151,13 @@ pub(crate) enum WriterCommand {
         message: Message,
         connection_epoch: u64,
         response_tx: tokio::sync::oneshot::Sender<Result<(), SendError>>,
+    },
+    /// [`Self::SendOnConnection`] behind a [`WriteGate`] the writer runs just before the write.
+    SendOnConnectionGated {
+        message: Message,
+        connection_epoch: u64,
+        gate: WriteGate,
+        response_tx: tokio::sync::oneshot::Sender<Result<GatedWrite, SendError>>,
     },
     /// Sends a pong if the active connection still owns the ping that caused it.
     SendPongOnConnection {
@@ -153,6 +175,10 @@ impl Debug for WriterCommand {
             Self::SendOnConnection { message, .. } => {
                 f.debug_tuple("SendOnConnection").field(message).finish()
             }
+            Self::SendOnConnectionGated { message, .. } => f
+                .debug_tuple("SendOnConnectionGated")
+                .field(message)
+                .finish(),
             Self::SendPongOnConnection { data, .. } => {
                 f.debug_tuple("SendPongOnConnection").field(data).finish()
             }

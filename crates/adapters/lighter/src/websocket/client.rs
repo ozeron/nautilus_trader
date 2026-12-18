@@ -47,7 +47,7 @@ use nautilus_network::{
     mode::ConnectionMode,
     websocket::{
         InitialConnectRetryPolicy, SubscriptionState, TransportBackend, WebSocketClient,
-        WebSocketConfig, channel_epoch_message_handler,
+        WebSocketConfig, WriteGate, channel_epoch_message_handler,
     },
 };
 use parking_lot::Mutex;
@@ -1110,18 +1110,21 @@ impl LighterWebSocketClient {
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
     ) -> Result<(), LighterWsError> {
-        self.send_tx_on_connection(tx_type, tx_info, None, self.connection_epoch())
+        self.send_tx_on_connection(tx_type, tx_info, None, self.connection_epoch(), None)
             .await
     }
 
     /// Dispatches a signed transaction on `connection_epoch`. Its `tx_hash` goes into the
-    /// request ID, which the venue echoes in its response, rejections included.
+    /// request ID, which the venue echoes in its response, rejections included. The network
+    /// writer runs `gate` immediately before the write; a refusal returns
+    /// [`LighterWsError::WriteRefused`] with nothing written.
     pub(crate) async fn send_tx_on_connection(
         &self,
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
         tx_hash: Option<&str>,
         connection_epoch: u64,
+        gate: Option<WriteGate>,
     ) -> Result<(), LighterWsError> {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         self.send_cmd(HandlerCommand::SendTx {
@@ -1129,6 +1132,7 @@ impl LighterWebSocketClient {
             tx_type,
             tx_info,
             connection_epoch,
+            gate,
             response_tx,
         })
         .await?;
@@ -1144,11 +1148,13 @@ impl LighterWebSocketClient {
         &self,
         data: super::messages::LighterWsSendTxBatch,
         connection_epoch: u64,
+        gate: Option<WriteGate>,
     ) -> Result<(), LighterWsError> {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         self.send_cmd(HandlerCommand::SendTxBatch {
             data,
             connection_epoch,
+            gate,
             response_tx,
         })
         .await?;
@@ -1402,6 +1408,33 @@ mod tests {
     };
 
     impl LighterWebSocketClient {
+        /// Runs `between` once the next sendTx or sendTxBatch command has left this client and
+        /// before the handler takes it (the window between a send path and the network writer),
+        /// then passes every command on to the handler.
+        pub(crate) async fn intercept_next_send_tx_for_test(
+            &self,
+            between: impl FnOnce() + Send + 'static,
+        ) {
+            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            let handler_tx = std::mem::replace(&mut *self.cmd_tx.write().await, cmd_tx);
+
+            get_runtime().spawn(async move {
+                let mut between = Some(between);
+                while let Some(command) = cmd_rx.recv().await {
+                    if matches!(
+                        command,
+                        HandlerCommand::SendTx { .. } | HandlerCommand::SendTxBatch { .. }
+                    ) && let Some(between) = between.take()
+                    {
+                        between();
+                    }
+                    if handler_tx.send(command).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
         pub(crate) async fn drop_next_send_tx_result_for_test(&self) {
             let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
             *self.cmd_tx.write().await = cmd_tx;

@@ -5062,16 +5062,17 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
     client.disconnect().await.expect("disconnect");
 }
 
-/// A create signed before the nonce alarm, still waiting for its send turn when the alarm is
-/// latched (a hashless 21104 behind an older unanswered tx), never reaches the wire.
+/// A create that has left its send path when the nonce alarm is latched (it sits between the
+/// client and the network writer) is refused at the socket: nothing reaches the venue, the order
+/// is rejected as never sent and its nonce goes back.
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_create_signed_before_the_nonce_alarm_is_not_written_after_it() {
+async fn test_create_in_flight_to_the_writer_at_the_nonce_alarm_is_not_written() {
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.expect("connect");
     let order = make_limit_order(
-        "O-SIGNED-BEFORE-ALARM",
+        "O-IN-FLIGHT-AT-ALARM",
         OrderSide::Buy,
         Quantity::from("0.0050"),
         Price::from("2361.31"),
@@ -5087,7 +5088,11 @@ async fn test_create_signed_before_the_nonce_alarm_is_not_written_after_it() {
     let prepared = context.sign_create_order(&plan).unwrap();
     let sent = state.send_txs().await.len();
 
-    client.dispatch.raise_nonce_alarm();
+    let dispatch = client.dispatch.clone();
+    context
+        .ws_client
+        .intercept_next_send_tx_for_test(move || dispatch.raise_nonce_alarm())
+        .await;
     context.send_create_order(prepared).await;
 
     let submitted = next_order_event(&mut rx, Duration::from_secs(2)).await;
@@ -5102,24 +5107,26 @@ async fn test_create_signed_before_the_nonce_alarm_is_not_written_after_it() {
         }
         other => panic!("expected OrderRejected, was {other:?}"),
     }
+    assert!(client.dispatch.nonce_stream_ambiguous());
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(state.send_txs().await.len(), sent, "nothing reaches the wire");
+    assert_eq!(state.send_txs().await.len(), sent, "nothing reaches the venue");
     assert_eq!(client.dispatch.pending_sendtx_len(), 0);
     assert!(client.dispatch.order_identity(&order.client_order_id()).is_none());
     assert_eq!(next_issued_nonce(&client), TEST_NEXT_NONCE, "its nonce went back");
     client.disconnect().await.expect("disconnect");
 }
 
-/// In a batch reaching the wire after the nonce alarm, the create is left out and refused; the
-/// cancel still goes.
+/// A batch of a create at N and a cancel at N + 1, in flight to the writer when the nonce alarm
+/// is latched: the frame is refused at the socket, the create is rejected as never sent, and the
+/// cancel goes on its own, signed down onto N. The venue applies it (no gap strands it).
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_batch_after_the_nonce_alarm_sends_its_cancel_and_refuses_its_create() {
+async fn test_batch_refused_at_the_nonce_alarm_still_cancels_onto_the_unsent_nonce() {
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.expect("connect");
     let order = make_limit_order(
-        "O-BATCH-AFTER-ALARM",
+        "O-BATCH-AT-ALARM",
         OrderSide::Buy,
         Quantity::from("0.0050"),
         Price::from("2361.31"),
@@ -5134,20 +5141,18 @@ async fn test_batch_after_the_nonce_alarm_sends_its_cancel_and_refuses_its_creat
         .unwrap();
     let create = context.sign_create_order(&plan).unwrap();
     let cancel = context
-        .sign_cancel_order(&CancelOrderPlan {
-            command_id: Some(UUID4::new()),
-            client_order_id: ClientOrderId::from("O-RESTING"),
-            strategy_id: StrategyId::from("S-001"),
-            instrument_id: order.instrument_id(),
-            venue_order_id: Some(VenueOrderId::from("123")),
-            market_index: TEST_MARKET_INDEX,
-            venue_index: 123,
-        })
+        .sign_cancel_order(&resting_cancel_plan(order.instrument_id()))
         .unwrap();
-    let cancel_nonce = cancel.nonce;
+    let create_nonce = create.nonce;
+    assert_eq!(create_nonce, TEST_NEXT_NONCE);
+    assert_eq!(cancel.nonce, create_nonce + 1);
     let sent = state.send_txs().await.len();
 
-    client.dispatch.raise_nonce_alarm();
+    let dispatch = client.dispatch.clone();
+    context
+        .ws_client
+        .intercept_next_send_tx_for_test(move || dispatch.raise_nonce_alarm())
+        .await;
     context
         .send_batch(vec![
             PreparedBatchTx::from(create),
@@ -5165,11 +5170,111 @@ async fn test_batch_after_the_nonce_alarm_sends_its_cancel_and_refuses_its_creat
     assert_eq!(rejected.client_order_id, order.client_order_id());
     assert!(rejected.reason.contains("LIGHTER_NONCE_ALARM"), "{}", rejected.reason);
     let frames = state.send_txs().await;
-    assert_eq!(frames.len(), sent + 1, "one batch frame");
+    assert_eq!(frames.len(), sent + 1, "only the cancel's frame is written");
     let infos = batch_cancel_infos(&frames[sent]);
     assert_eq!(infos.len(), 1, "the cancel only");
-    assert_eq!(infos[0]["Nonce"], cancel_nonce);
+    assert_eq!(infos[0]["Index"], 123);
+    assert_eq!(
+        venue_applied_nonces(&frames[sent..], TEST_NEXT_NONCE),
+        vec![create_nonce],
+        "the venue applies the cancel at the unsent nonce",
+    );
     client.disconnect().await.expect("disconnect");
+}
+
+/// A create at N and a cancel at N + 1 in frames of their own: the create, in flight to the
+/// writer when the nonce alarm is latched, is refused at the socket; the cancel, signed before
+/// it, waits for its turn and is signed down onto N, which the venue applies.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cancel_behind_a_create_refused_at_the_nonce_alarm_takes_its_unsent_nonce() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    let order = make_limit_order(
+        "O-SINGLE-AT-ALARM",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    let plan = client.prepare_create_order_plan(&order, None).unwrap();
+    let context = client
+        .fanout_dispatch_context(client.credential.as_ref().unwrap())
+        .unwrap();
+    let create = context.sign_create_order(&plan).unwrap();
+    let cancel = context
+        .sign_cancel_order(&resting_cancel_plan(order.instrument_id()))
+        .unwrap();
+    let create_nonce = create.nonce;
+    assert_eq!(cancel.nonce, create_nonce + 1);
+    let sent = state.send_txs().await.len();
+
+    let dispatch = client.dispatch.clone();
+    context
+        .ws_client
+        .intercept_next_send_tx_for_test(move || dispatch.raise_nonce_alarm())
+        .await;
+    tokio::join!(
+        context.send_create_order(create),
+        context.send_cancel_order(cancel, false),
+    );
+
+    let mut rejected = None;
+    while let Some(event) = next_order_event(&mut rx, Duration::from_millis(500)).await {
+        if let OrderEventAny::Rejected(r) = event {
+            rejected = Some(r);
+        }
+    }
+    let rejected = rejected.expect("the create is rejected");
+    assert!(rejected.reason.contains("LIGHTER_NONCE_ALARM"), "{}", rejected.reason);
+    let frames = state.send_txs().await;
+    assert_eq!(frames.len(), sent + 1, "only the cancel is written");
+    assert_eq!(send_tx_type(&frames[sent]), LighterTxType::CancelOrder as u8);
+    assert_eq!(send_tx_info(&frames[sent])["Index"], 123);
+    assert_eq!(
+        venue_applied_nonces(&frames[sent..], TEST_NEXT_NONCE),
+        vec![create_nonce],
+        "the venue applies the cancel at the unsent nonce",
+    );
+    client.disconnect().await.expect("disconnect");
+}
+
+fn resting_cancel_plan(instrument_id: InstrumentId) -> CancelOrderPlan {
+    CancelOrderPlan {
+        command_id: Some(UUID4::new()),
+        client_order_id: ClientOrderId::from("O-RESTING"),
+        strategy_id: StrategyId::from("S-001"),
+        instrument_id,
+        venue_order_id: Some(VenueOrderId::from("123")),
+        market_index: TEST_MARKET_INDEX,
+        venue_index: 123,
+    }
+}
+
+/// The nonces the venue applies from `frames` (sendTx and sendTxBatch, in write order) from its
+/// next nonce `next`: Lighter applies a key's nonces consecutively (`skip_nonce = 0`), so a
+/// transaction behind a gap is refused and leaves its nonce unused.
+fn venue_applied_nonces(frames: &[Value], mut next: i64) -> Vec<i64> {
+    let mut applied = Vec::new();
+    for frame in frames {
+        let infos = if frame["type"] == "jsonapi/sendtxbatch" {
+            batch_tx_infos(frame)
+        } else {
+            vec![send_tx_info(frame)]
+        };
+        for info in infos {
+            let nonce = info["Nonce"].as_i64().expect("a signed nonce");
+            if nonce == next {
+                applied.push(nonce);
+                next += 1;
+            }
+        }
+    }
+    applied
 }
 
 #[rstest]

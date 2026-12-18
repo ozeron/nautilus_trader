@@ -97,8 +97,8 @@ use super::{
     },
     frame::FrameStream,
     types::{
-        CloseHandler, EpochMessageHandler, EpochPingHandler, MessageHandler, MessageReader,
-        MessageWriter, PingHandler, WriterCommand,
+        CloseHandler, EpochMessageHandler, EpochPingHandler, GatedWrite, MessageHandler,
+        MessageReader, MessageWriter, PingHandler, WriteGate, WriterCommand,
     },
 };
 #[cfg(feature = "transport-sockudo")]
@@ -2059,6 +2059,11 @@ impl WebSocketClientInner {
                             {
                                 _ = response_tx.send(Err(SendError::ConnectionChanged));
                             }
+                            WriterCommand::SendOnConnectionGated { response_tx, .. }
+                                if mode.is_reconnect() =>
+                            {
+                                _ = response_tx.send(Err(SendError::ConnectionChanged));
+                            }
                             WriterCommand::SendPongOnConnection {
                                 data,
                                 connection_epoch: expected_epoch,
@@ -2115,6 +2120,43 @@ impl WebSocketClientInner {
                                 // the message as the ordinary send path does.
                                 let result = Self::write_outbound(&mut active_writer, message)
                                     .await
+                                    .map_err(|e| {
+                                        e.map_or(SendError::WriteTimeout, |e| {
+                                            SendError::BrokenPipe(e.to_string())
+                                        })
+                                    });
+
+                                let send_failed = result.is_err();
+                                _ = response_tx.send(result);
+
+                                if send_failed
+                                    && request_reconnect() == ReconnectRequestOutcome::Accepted
+                                {
+                                    log::warn!("Writer triggering reconnect");
+                                }
+                            }
+                            WriterCommand::SendOnConnectionGated {
+                                message,
+                                connection_epoch: expected_epoch,
+                                gate,
+                                response_tx,
+                            } => {
+                                let epoch = connection_epoch.load(Ordering::Acquire);
+                                if epoch != expected_epoch {
+                                    _ = response_tx.send(Err(SendError::ConnectionChanged));
+                                    continue;
+                                }
+
+                                // The last decision before the bytes reach the socket: a refused
+                                // message is never written, so its sender knows it was not sent.
+                                if !gate() {
+                                    _ = response_tx.send(Ok(GatedWrite::Refused));
+                                    continue;
+                                }
+
+                                let result = Self::write_outbound(&mut active_writer, message)
+                                    .await
+                                    .map(|()| GatedWrite::Written)
                                     .map_err(|e| {
                                         e.map_or(SendError::WriteTimeout, |e| {
                                             SendError::BrokenPipe(e.to_string())
@@ -3454,6 +3496,43 @@ impl WebSocketClient {
             .send_control(WriterCommand::SendOnConnection {
                 message: Message::Text(data.into()),
                 connection_epoch,
+                response_tx,
+            })?;
+
+        response_rx
+            .await
+            .map_err(|e| SendError::BrokenPipe(e.to_string()))?
+    }
+
+    /// [`Self::send_text_on_connection`] behind `gate`, which the writer task runs immediately
+    /// before the write, after the connection-ownership check. When it returns `false` nothing
+    /// is written and the result is `Ok(GatedWrite::Refused)`: a definite unsent outcome.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::send_text_on_connection`].
+    pub async fn send_text_on_connection_gated(
+        &self,
+        data: String,
+        keys: Option<&[Ustr]>,
+        connection_epoch: u64,
+        gate: WriteGate,
+    ) -> Result<GatedWrite, SendError> {
+        self.check_not_terminal()?;
+        self.await_rate_limit_or_closed(keys).await?;
+        self.wait_for_active().await?;
+
+        log::trace!(
+            "Sending gated text frame once: epoch={connection_epoch} ({} bytes)",
+            data.len()
+        );
+
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        self.writer_tx
+            .send_control(WriterCommand::SendOnConnectionGated {
+                message: Message::Text(data.into()),
+                connection_epoch,
+                gate,
                 response_tx,
             })?;
 
@@ -10120,6 +10199,70 @@ mod rust_tests {
             .await
             .expect("heartbeat task should stop after close")
             .unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_gated_send_runs_its_gate_at_the_write_and_writes_nothing_when_refused() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recording_state = Arc::new(RecordingState {
+            messages: Arc::clone(&recorded),
+            recorded_notify: tokio::sync::Notify::new(),
+        });
+        let transport: BoxedWsTransport = Box::pin(RecordingTransport {
+            state: Arc::clone(&recording_state),
+        });
+        let (writer, _reader) = transport.split();
+        let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Active.as_u8()));
+        let (writer_tx, writer_rx) = crate::writer::channel(crate::writer::DEFAULT_WRITER_CAPACITY);
+        let write_task = WebSocketClientInner::spawn_write_task(
+            Arc::clone(&connection_state),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(true)),
+            writer,
+            writer_rx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(OnceLock::new()),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+
+        let refuse: WriteGate = Arc::new(|| false);
+        let allow: WriteGate = Arc::new(|| true);
+        let (refused_tx, refused_rx) = tokio::sync::oneshot::channel();
+        let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+        writer_tx
+            .send_control(WriterCommand::SendOnConnectionGated {
+                message: Message::text("refused"),
+                connection_epoch: 0,
+                gate: refuse,
+                response_tx: refused_tx,
+            })
+            .unwrap();
+        writer_tx
+            .send_control(WriterCommand::SendOnConnectionGated {
+                message: Message::text("written"),
+                connection_epoch: 0,
+                gate: allow,
+                response_tx: written_tx,
+            })
+            .unwrap();
+
+        let refused = tokio::time::timeout(Duration::from_secs(2), refused_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let written = tokio::time::timeout(Duration::from_secs(2), written_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refused.unwrap(), GatedWrite::Refused);
+        assert_eq!(written.unwrap(), GatedWrite::Written);
+        assert_eq!(*recorded.lock(), vec![Message::text("written")]);
+
+        connection_state.store(ConnectionMode::Closed.as_u8(), Ordering::SeqCst);
+        drop(writer_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), write_task).await;
     }
 
     #[rstest]

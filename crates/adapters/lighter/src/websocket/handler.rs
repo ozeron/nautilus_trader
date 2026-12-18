@@ -46,7 +46,7 @@ use nautilus_network::{
     RECONNECTED,
     error::SendError,
     retry::{RetryManager, create_websocket_retry_manager},
-    websocket::{SubscriptionState, WebSocketClient},
+    websocket::{GatedWrite, SubscriptionState, WebSocketClient, WriteGate},
 };
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
@@ -84,6 +84,7 @@ use crate::{
         enums::LighterCandleResolution,
         rate_limit::LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY,
     },
+    execution::LIGHTER_NONCE_ALARM,
     http::models::{LighterOrder, LighterTrade},
 };
 
@@ -164,11 +165,15 @@ pub enum HandlerCommand {
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
         connection_epoch: u64,
+        // Run by the network writer immediately before the write (see
+        // `WsDispatchState::wire_gate`).
+        gate: Option<WriteGate>,
         response_tx: tokio::sync::oneshot::Sender<Result<(), LighterWsError>>,
     },
     SendTxBatch {
         data: super::messages::LighterWsSendTxBatch,
         connection_epoch: u64,
+        gate: Option<WriteGate>,
         response_tx: tokio::sync::oneshot::Sender<Result<(), LighterWsError>>,
     },
 }
@@ -446,12 +451,31 @@ impl FeedHandler {
         &self,
         payload: String,
         connection_epoch: u64,
+        gate: Option<WriteGate>,
     ) -> Result<(), LighterWsError> {
         if let Some(client) = &self.inner {
-            match client
-                .send_text_on_connection(payload, None, connection_epoch)
-                .await
-            {
+            let result = match gate {
+                Some(gate) => match client
+                    .send_text_on_connection_gated(payload, None, connection_epoch, gate)
+                    .await
+                {
+                    Ok(GatedWrite::Written) => Ok(()),
+                    // The only gate on this path is the nonce alarm's (`WsDispatchState::wire_gate`).
+                    Ok(GatedWrite::Refused) => {
+                        return Err(LighterWsError::WriteRefused(format!(
+                            "{LIGHTER_NONCE_ALARM}: the nonce stream is ambiguous; nothing was \
+                             written"
+                        )));
+                    }
+                    Err(e) => Err(e),
+                },
+                None => {
+                    client
+                        .send_text_on_connection(payload, None, connection_epoch)
+                        .await
+                }
+            };
+            match result {
                 Err(SendError::BrokenPipe(message)) => {
                     Err(LighterWsError::SendTxOutcomeUnknown(message))
                 }
@@ -516,6 +540,7 @@ impl FeedHandler {
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
         connection_epoch: u64,
+        gate: Option<WriteGate>,
     ) -> Result<(), LighterWsError> {
         let request = LighterWsRequest::SendTx {
             data: super::messages::LighterWsSendTx {
@@ -532,7 +557,7 @@ impl FeedHandler {
                     payload.len(),
                 );
 
-                match self.send_once(payload, connection_epoch).await {
+                match self.send_once(payload, connection_epoch, gate).await {
                     Ok(()) => Ok(()),
                     Err(e) => {
                         log::debug!("Error dispatching Lighter sendTx (tx_type={tx_type}): {e}");
@@ -671,9 +696,9 @@ impl FeedHandler {
                         HandlerCommand::SetExecutionContext { account_id, account_index } => {
                             self.exec_account = Some((account_id, account_index));
                         }
-                        HandlerCommand::SendTxBatch { data, connection_epoch, response_tx } => {
+                        HandlerCommand::SendTxBatch { data, connection_epoch, gate, response_tx } => {
                             let result = match serde_json::to_string(&LighterWsRequest::SendTxBatch { data }) {
-                                Ok(payload) => self.send_once(payload, connection_epoch).await,
+                                Ok(payload) => self.send_once(payload, connection_epoch, gate).await,
                                 Err(e) => Err(LighterWsError::Client(format!("failed to serialize Lighter sendTxBatch: {e}"))),
                             };
                             let _ = response_tx.send(result);
@@ -683,10 +708,11 @@ impl FeedHandler {
                             tx_type,
                             tx_info,
                             connection_epoch,
+                            gate,
                             response_tx,
                         } => {
                             let result = self
-                                .dispatch_send_tx(id, tx_type, tx_info, connection_epoch)
+                                .dispatch_send_tx(id, tx_type, tx_info, connection_epoch, gate)
                                 .await;
 
                             if response_tx.send(result).is_err() {
@@ -2468,7 +2494,8 @@ pub(crate) fn should_retry_lighter_ws_error(error: &LighterWsError) -> bool {
         LighterWsError::Authentication(_)
         | LighterWsError::Parse(_)
         | LighterWsError::Client(_)
-        | LighterWsError::SendTxOutcomeUnknown(_) => false,
+        | LighterWsError::SendTxOutcomeUnknown(_)
+        | LighterWsError::WriteRefused(_) => false,
     }
 }
 
@@ -5026,6 +5053,7 @@ mod tests {
                 )
                 .unwrap(),
                 connection_epoch: 0,
+                gate: None,
                 response_tx,
             })
             .unwrap();
