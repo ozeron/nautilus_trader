@@ -4961,8 +4961,9 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
     // name their transactions only by request ID. Each rejects its own order.
     // The invalid nonce arrives while older transactions are still unanswered,
     // so a resync could reissue their nonces: that raises the nonce alarm instead
-    // of resyncing, and the next order still re-signs the first rejected nonce
-    // because rejected transactions consume none.
+    // of resyncing. From then on a create is denied before it signs, and the
+    // nonce it would have taken is still the first rejected one, because
+    // rejected transactions consume none.
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.expect("connect");
@@ -5053,12 +5054,9 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
         false,
         false,
     );
-    cache_order(&cache, next.clone());
-    client.submit_order(submit_command(&next)).expect("submit");
-    await_send_tx_count(&state, baseline + 4).await;
     assert_eq!(
-        send_tx_info(&state.send_txs().await[baseline + 3])["Nonce"],
-        json!(TEST_NEXT_NONCE)
+        create_denied_by_nonce_alarm(&mut client, &mut rx, &cache, &state, &next).await,
+        TEST_NEXT_NONCE
     );
 
     client.disconnect().await.expect("disconnect");
@@ -15612,6 +15610,42 @@ async fn test_scheduled_cancel_timeout_preserves_order_nonce_on_wire() {
     client.disconnect().await.unwrap();
     assert!(client.pending_tasks_all_finished());
     assert_eq!(state.send_txs().await, frames);
+}
+
+/// The nonce the client's allocator issues next, read without taking one.
+fn next_issued_nonce(client: &LighterExecutionClient) -> i64 {
+    let account = i64::try_from(TEST_ACCOUNT_INDEX).unwrap();
+    client
+        .dispatch
+        .nonce_manager
+        .last_issued(account, TEST_API_KEY_INDEX)
+        .expect("the nonce stream is initialised")
+        + 1
+}
+
+/// After the nonce alarm a create is denied before it signs: nothing reaches the venue and no
+/// nonce is taken. Returns the nonce the allocator issues next (a resync would have moved it).
+async fn create_denied_by_nonce_alarm(
+    client: &mut LighterExecutionClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    cache: &Rc<RefCell<Cache>>,
+    state: &TestServerState,
+    order: &OrderAny,
+) -> i64 {
+    cache_order(cache, order.clone());
+    let sent = state.send_txs().await.len();
+    client.submit_order(submit_command(order)).unwrap();
+    let denied = next_order_event(rx, Duration::from_secs(2))
+        .await
+        .expect("an order event");
+    assert!(
+        matches!(&denied, OrderEventAny::Denied(d) if d.reason.contains("LIGHTER_NONCE_ALARM")),
+        "{}: {denied:?}",
+        order.client_order_id(),
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(state.send_txs().await.len(), sent, "a denied create sends nothing");
+    next_issued_nonce(client)
 }
 
 #[path = "inflight_cancel.rs"]

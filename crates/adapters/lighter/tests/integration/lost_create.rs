@@ -325,6 +325,18 @@ fn e_order_id(event: &ExecutionEvent) -> Option<ClientOrderId> {
 }
 
 /// Submits `name` and returns the nonce it was signed at.
+/// After the nonce alarm: the next create is denied unsigned; the nonce it would have taken.
+async fn nonce_after_alarm(lost: &mut Lost, name: &str) -> i64 {
+    create_denied_by_nonce_alarm(
+        &mut lost.client,
+        &mut lost.rx,
+        &lost.cache,
+        &lost.state,
+        &limit_order(name),
+    )
+    .await
+}
+
 async fn next_send_nonce(lost: &mut Lost, name: &str) -> i64 {
     let (_, info) = submit_unanswered(
         &mut lost.client,
@@ -743,14 +755,15 @@ async fn an_unanswered_fence_does_not_hold_the_stream() {
     nonce_alarm(&mut system_rx).await;
     tokio::time::sleep(Duration::from_millis(300)).await; // a resync would land here
     assert_eq!(
-        next_send_nonce(&mut lost, "O-C").await,
+        nonce_after_alarm(&mut lost, "O-C").await,
         nonce + 1,
-        "B's refused nonce is issued again, the fence's is not"
+        "B's refused nonce is next, the fence's is not"
     );
 
+    // The fence's answer moves nothing back (O-C, denied, took no nonce).
     answer(&state, &hash(&state, 16, &fence), 200);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(next_send_nonce(&mut lost, "O-D").await, nonce + 2);
+    assert_eq!(nonce_after_alarm(&mut lost, "O-D").await, nonce + 1);
     state.hold_send_tx_acks.store(false, Ordering::Release);
     lost.client.disconnect().await.unwrap();
 }
@@ -784,9 +797,9 @@ async fn a_21104_behind_an_unanswered_tx_raises_the_alarm_not_a_resync() {
     nonce_alarm(&mut system_rx).await;
     tokio::time::sleep(Duration::from_millis(300)).await; // a resync would land here
     assert_eq!(
-        next_send_nonce(&mut lost, "O-C").await,
+        nonce_after_alarm(&mut lost, "O-C").await,
         nonce + 1,
-        "A's nonce was issued again"
+        "A's nonce would be issued again"
     );
     assert_eq!(
         lost.cache.borrow().order(&id).unwrap().status(),
@@ -880,7 +893,7 @@ async fn an_unattributed_answer_in_the_window_stops(#[case] unknown: Option<&str
     }
     assert_eq!(fences_after(&state.send_txs().await, sent), 0, "no fence");
     assert!(!lost.client.dispatch.lost_window_open(), "the resolution stopped");
-    assert_eq!(next_send_nonce(&mut lost, "O-AFTER").await, nonce + 2, "no resync");
+    assert_eq!(nonce_after_alarm(&mut lost, "O-AFTER").await, nonce + 2, "no resync");
     state.hold_send_tx_acks.store(false, Ordering::Release);
     lost.client.disconnect().await.unwrap();
 }
@@ -938,7 +951,7 @@ async fn hashless_refusal_during_the_first_order_lookup_raises_the_alarm() {
         );
     }
     assert_eq!(fences_after(&state.send_txs().await, sent), 0, "no fence");
-    assert_eq!(next_send_nonce(&mut lost, "O-AFTER").await, nonce + 2, "no resync");
+    assert_eq!(nonce_after_alarm(&mut lost, "O-AFTER").await, nonce + 2, "no resync");
     state.hold_send_tx_acks.store(false, Ordering::Release);
     lost.client.disconnect().await.unwrap();
 }
@@ -1152,14 +1165,10 @@ async fn hashless_answer_after_a_lost_create_is_not_attributed() {
     );
     nonce_alarm(&mut system_rx).await;
 
-    // The stream was left alone: the next send continues past the next order's nonce.
-    let (_, after) =
-        submit_unanswered(&mut client, &mut rx, &cache, &mut engine, &state, "O-AFTER").await;
-    assert_eq!(
-        after["Nonce"],
-        nonce + 2,
-        "the next order's nonce was issued again"
-    );
+    // The stream was left alone: the next nonce is past the next order's (the create is denied).
+    let order = limit_order("O-AFTER");
+    let after = create_denied_by_nonce_alarm(&mut client, &mut rx, &cache, &state, &order).await;
+    assert_eq!(after, nonce + 2, "the next order's nonce would be issued again");
     state.hold_send_tx_acks.store(false, Ordering::Release);
     client.disconnect().await.unwrap();
 }
