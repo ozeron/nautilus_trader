@@ -33,6 +33,7 @@ __all__ = [
     "LighterEnvironment",
     "LighterExecutionClientConfig",
     "LighterExecutionClientFactory",
+    "lighter_accounting_alarms",
     "revoke_lighter_integrator",
 ]
 

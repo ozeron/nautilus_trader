@@ -20,6 +20,7 @@ __all__ = [
     "LighterEnvironment",
     "LighterExecutionClientConfig",
     "LighterExecutionClientFactory",
+    "lighter_accounting_alarms",
     "revoke_lighter_integrator",
 ]
 
@@ -159,6 +160,8 @@ class LighterDeployment(enum.Enum):
 class LighterEnvironment(enum.Enum):
     MAINNET = ...
     TESTNET = ...
+
+def lighter_accounting_alarms() -> list[str]: ...
 
 def revoke_lighter_integrator(
     environment: LighterEnvironment = LighterEnvironment.MAINNET,

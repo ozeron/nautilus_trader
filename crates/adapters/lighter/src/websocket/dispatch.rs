@@ -27,7 +27,7 @@ use std::{
     num::NonZeroU64,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1379,6 +1379,26 @@ pub(crate) const NONCE_STREAM_ENDPOINT: &str = "lighter-nonce-stream";
 /// that bounds its loss from fills must stop: CR005's exec guard fails the session closed.
 pub(crate) const FILL_RECOVERY_ENDPOINT: &str = "lighter-fill-recovery";
 
+/// The accounting alarms any Lighter execution client in this process has raised, latched for
+/// the life of the process (bits: [`ALARM_NONCE`], [`ALARM_FILLS`]). Unlike the socket events
+/// above, which reach only running components, this still holds what was raised while the node
+/// shut down, after its strategies stopped: a runner reads it once the node is disposed.
+static ACCOUNTING_ALARMS: AtomicU8 = AtomicU8::new(0);
+const ALARM_NONCE: u8 = 1;
+const ALARM_FILLS: u8 = 2;
+
+/// The accounting alarms raised in this process so far (`nonce_ambiguous`, `fills_missing`).
+#[cfg(any(test, feature = "python"))]
+#[must_use]
+pub(crate) fn accounting_alarms() -> Vec<&'static str> {
+    let raised = ACCOUNTING_ALARMS.load(Ordering::Acquire);
+    [(ALARM_NONCE, "nonce_ambiguous"), (ALARM_FILLS, "fills_missing")]
+        .into_iter()
+        .filter(|(bit, _)| raised & bit != 0)
+        .map(|(_, name)| name)
+        .collect()
+}
+
 /// The nonce stream is ambiguous when an answer cannot be attributed by hash in the lost-create
 /// window or while a resolved lost create still owes its answer, or when a resolution ends
 /// unfinished: the client no longer knows which nonces the venue will apply. From then on no
@@ -1945,6 +1965,7 @@ impl WsDispatchState {
 
     /// Reports fills lost for good on [`FILL_RECOVERY_ENDPOINT`] (see there).
     pub(crate) fn report_unrecovered_fills(&self) {
+        ACCOUNTING_ALARMS.fetch_or(ALARM_FILLS, Ordering::AcqRel);
         self.publish_socket_state(FILL_RECOVERY_ENDPOINT, SocketState::Disconnected);
     }
 
@@ -1985,6 +2006,7 @@ impl WsDispatchState {
     /// Latches the alarm; the caller holds the send queue lock. True when newly raised: the
     /// caller publishes it after releasing the lock.
     fn latch_nonce_alarm(&self, _queue: &VecDeque<PendingSendTx>) -> bool {
+        ACCOUNTING_ALARMS.fetch_or(ALARM_NONCE, Ordering::AcqRel);
         !self.nonce_alarm.raised.swap(true, Ordering::AcqRel)
     }
 
@@ -7228,6 +7250,17 @@ mod tests {
         state.pending_sendtx.lock()[0].batch_id = Some("b".to_string());
         assert!(!state.older_sendtx_unanswered(Some(&refused(102, Some("b")))));
         assert!(state.older_sendtx_unanswered(Some(&refused(102, Some("c")))));
+    }
+
+    /// Both accounting alarms are latched process-wide where they are raised, so a runner can
+    /// read them after the node is gone. Other tests raise them too (one process): only presence.
+    #[rstest]
+    fn accounting_alarms_are_latched_for_the_process() {
+        let state = WsDispatchState::new();
+        state.report_unrecovered_fills();
+        assert!(accounting_alarms().contains(&"fills_missing"));
+        state.raise_nonce_alarm();
+        assert!(accounting_alarms().contains(&"nonce_ambiguous"));
     }
 
     /// The wire gate is evaluated when the writer reaches the frame: a create gated before the

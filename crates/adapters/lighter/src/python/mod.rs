@@ -183,6 +183,19 @@ fn py_revoke_lighter_integrator(
     })
 }
 
+/// The accounting alarms any Lighter execution client in this process has raised
+/// (`nonce_ambiguous`, `fills_missing`), latched for the life of the process. Read it after the
+/// node is disposed: it includes alarms raised while the node shut down.
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.lighter")]
+#[pyfunction]
+#[pyo3(name = "lighter_accounting_alarms")]
+fn py_lighter_accounting_alarms() -> Vec<String> {
+    crate::websocket::dispatch::accounting_alarms()
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
 /// Exposed through `nautilus_trader.adapters.lighter`.
 #[pymodule]
 pub fn lighter(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -203,6 +216,7 @@ pub fn lighter(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LighterExecutionClientConfig>()?;
     m.add_class::<LighterExecutionClientFactory>()?;
     m.add_function(wrap_pyfunction!(py_revoke_lighter_integrator, m)?)?;
+    m.add_function(wrap_pyfunction!(py_lighter_accounting_alarms, m)?)?;
 
     let registry = get_global_pyo3_registry();
 
