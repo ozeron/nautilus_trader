@@ -123,11 +123,15 @@ pub fn channel_epoch_message_handler() -> (
     (handler, rx)
 }
 
-/// Decides on the writer task, immediately before an ownership-bound message is written, whether
-/// it may go: the last point before its bytes reach the socket. `false` writes nothing, and the
-/// sender gets [`GatedWrite::Refused`], a definite unsent result. Runs once per message, after the
-/// connection-ownership check, on the writer task: keep it short and non-blocking.
-pub type WriteGate = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Decides on the writer task whether an ownership-bound message may go, atomically with handing
+/// it to the transport. The writer first drains the transport, so a backpressured sink waits before
+/// the decision, never between the decision and the hand-off. It then calls the gate with `admit`;
+/// the gate calls `admit` at most once, while it still holds whatever makes its decision atomic, and
+/// `admit` hands the message to the transport and starts its write. A gate that does not call
+/// `admit` refuses the message: nothing is written and the sender gets [`GatedWrite::Refused`], a
+/// definite unsent result. A message `admit` handed over is in flight: a later failure is reported
+/// as a send error, like any started write. Keep the gate short and non-blocking.
+pub type WriteGate = Arc<dyn Fn(&mut dyn FnMut()) + Send + Sync>;
 
 /// The outcome of a gated send that did not fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +156,7 @@ pub(crate) enum WriterCommand {
         connection_epoch: u64,
         response_tx: tokio::sync::oneshot::Sender<Result<(), SendError>>,
     },
-    /// [`Self::SendOnConnection`] behind a [`WriteGate`] the writer runs just before the write.
+    /// [`Self::SendOnConnection`] behind a [`WriteGate`] the writer runs at the hand-off.
     SendOnConnectionGated {
         message: Message,
         connection_epoch: u64,

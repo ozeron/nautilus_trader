@@ -62,6 +62,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -2147,16 +2148,11 @@ impl WebSocketClientInner {
                                     continue;
                                 }
 
-                                // The last decision before the bytes reach the socket: a refused
-                                // message is never written, so its sender knows it was not sent.
-                                if !gate() {
-                                    _ = response_tx.send(Ok(GatedWrite::Refused));
-                                    continue;
-                                }
-
-                                let result = Self::write_outbound(&mut active_writer, message)
+                                // The decision and the hand-off to the transport are one step
+                                // under the gate: a refused message is never written, so its
+                                // sender knows it was not sent.
+                                let result = Self::write_gated(&mut active_writer, message, &gate)
                                     .await
-                                    .map(|()| GatedWrite::Written)
                                     .map_err(|e| {
                                         e.map_or(SendError::WriteTimeout, |e| {
                                             SendError::BrokenPipe(e.to_string())
@@ -2275,6 +2271,60 @@ impl WebSocketClientInner {
 
         match send_result {
             Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                if is_connection_drop_transport_error(&e) {
+                    log::warn!("Failed to send message: {e}");
+                } else {
+                    log::error!("Failed to send message: {e}");
+                }
+
+                Err(Some(e))
+            }
+            Err(_) => {
+                log::warn!("Timed out sending message after {WRITE_TIMEOUT_SECS}s");
+                Err(None)
+            }
+        }
+    }
+
+    /// Writes `message` only if `gate` admits it at the hand-off (see [`WriteGate`]).
+    ///
+    /// First drains the transport (`poll_flush`), so any backpressure is waited out before the
+    /// gate decides; both transports are ready to accept once flushed. The gate then hands the
+    /// message over and starts its flush while it still holds its decision. Nothing awaits between
+    /// the decision and the hand-off.
+    async fn write_gated(
+        writer: &mut MessageWriter,
+        message: Message,
+        gate: &WriteGate,
+    ) -> Result<GatedWrite, Option<TransportError>> {
+        let mut message = Some(message);
+        let mut handed_off = false;
+        let write = std::future::poll_fn(|cx| {
+            if handed_off {
+                return writer.poll_flush_unpin(cx).map_ok(|()| GatedWrite::Written);
+            }
+            std::task::ready!(writer.poll_flush_unpin(cx))?;
+            let mut started: Option<Poll<Result<(), TransportError>>> = None;
+            gate(&mut || {
+                if let Some(frame) = message.take() {
+                    started = Some(match writer.start_send_unpin(frame) {
+                        Ok(()) => writer.poll_flush_unpin(cx),
+                        Err(e) => Poll::Ready(Err(e)),
+                    });
+                }
+            });
+            match started {
+                None => Poll::Ready(Ok(GatedWrite::Refused)),
+                Some(flush) => {
+                    handed_off = true;
+                    flush.map_ok(|()| GatedWrite::Written)
+                }
+            }
+        });
+
+        match dst::time::timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), write).await {
+            Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(e)) => {
                 if is_connection_drop_transport_error(&e) {
                     log::warn!("Failed to send message: {e}");
@@ -3504,9 +3554,10 @@ impl WebSocketClient {
             .map_err(|e| SendError::BrokenPipe(e.to_string()))?
     }
 
-    /// [`Self::send_text_on_connection`] behind `gate`, which the writer task runs immediately
-    /// before the write, after the connection-ownership check. When it returns `false` nothing
-    /// is written and the result is `Ok(GatedWrite::Refused)`: a definite unsent outcome.
+    /// [`Self::send_text_on_connection`] behind `gate`, which the writer task runs after the
+    /// connection-ownership check, once the transport has drained, atomically with the hand-off
+    /// (see [`WriteGate`]). When it refuses, nothing is written and the result is
+    /// `Ok(GatedWrite::Refused)`: a definite unsent outcome.
     ///
     /// # Errors
     ///
@@ -9011,6 +9062,78 @@ mod rust_tests {
         }
     }
 
+    /// A transport that takes nothing until released: `poll_ready` and `poll_flush` stay pending,
+    /// like a socket whose send buffer is full. `start_send` records the frame (bytes accepted).
+    #[derive(Default)]
+    struct BackpressureState {
+        released: AtomicBool,
+        waker: Mutex<Option<std::task::Waker>>,
+        accepted: Mutex<Vec<Message>>,
+    }
+
+    impl BackpressureState {
+        fn poll_released(&self, cx: &mut Context<'_>) -> Poll<Result<(), TransportError>> {
+            if self.released.load(Ordering::Acquire) {
+                return Poll::Ready(Ok(()));
+            }
+            *self.waker.lock() = Some(cx.waker().clone());
+            if self.released.load(Ordering::Acquire) {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn release(&self) {
+            self.released.store(true, Ordering::Release);
+            if let Some(waker) = self.waker.lock().take() {
+                waker.wake();
+            }
+        }
+    }
+
+    struct BackpressuredTransport {
+        state: Arc<BackpressureState>,
+    }
+
+    impl futures_util::Stream for BackpressuredTransport {
+        type Item = Result<Message, TransportError>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    impl futures_util::Sink<Message> for BackpressuredTransport {
+        type Error = TransportError;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.state.poll_released(cx)
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.state.accepted.lock().push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.state.poll_released(cx)
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     #[cfg(target_os = "linux")]
     struct FailingSendTransport;
 
@@ -10227,8 +10350,8 @@ mod rust_tests {
             None,
         );
 
-        let refuse: WriteGate = Arc::new(|| false);
-        let allow: WriteGate = Arc::new(|| true);
+        let refuse: WriteGate = Arc::new(|_admit: &mut dyn FnMut()| {});
+        let allow: WriteGate = Arc::new(|admit: &mut dyn FnMut()| admit());
         let (refused_tx, refused_rx) = tokio::sync::oneshot::channel();
         let (written_tx, written_rx) = tokio::sync::oneshot::channel();
         writer_tx
@@ -10259,6 +10382,71 @@ mod rust_tests {
         assert_eq!(refused.unwrap(), GatedWrite::Refused);
         assert_eq!(written.unwrap(), GatedWrite::Written);
         assert_eq!(*recorded.lock(), vec![Message::text("written")]);
+
+        connection_state.store(ConnectionMode::Closed.as_u8(), Ordering::SeqCst);
+        drop(writer_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), write_task).await;
+    }
+
+    /// The window after the gate's decision and before the transport accepts the frame: the
+    /// writer must not decide and then wait. Here the transport is backpressured when the gated
+    /// frame reaches the writer, the gate's condition flips while it waits (an alarm latched on
+    /// another task), and then the transport frees up. The frame is refused and never accepted.
+    #[rstest]
+    #[tokio::test]
+    async fn test_gated_send_decides_when_the_transport_can_take_the_frame_not_before() {
+        let state = Arc::new(BackpressureState::default());
+        let transport: BoxedWsTransport = Box::pin(BackpressuredTransport {
+            state: Arc::clone(&state),
+        });
+        let (writer, _reader) = transport.split();
+        let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Active.as_u8()));
+        let (writer_tx, writer_rx) = crate::writer::channel(crate::writer::DEFAULT_WRITER_CAPACITY);
+        let write_task = WebSocketClientInner::spawn_write_task(
+            Arc::clone(&connection_state),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(true)),
+            writer,
+            writer_rx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(OnceLock::new()),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+
+        let alarm = Arc::new(Mutex::new(false));
+        let gate_alarm = Arc::clone(&alarm);
+        let gate: WriteGate = Arc::new(move |admit: &mut dyn FnMut()| {
+            let alarm = gate_alarm.lock();
+            if !*alarm {
+                admit();
+            }
+        });
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        writer_tx
+            .send_control(WriterCommand::SendOnConnectionGated {
+                message: Message::text("create"),
+                connection_epoch: 0,
+                gate,
+                response_tx,
+            })
+            .unwrap();
+
+        // The writer has taken the command and is waiting on the transport.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        *alarm.lock() = true;
+        state.release();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), response_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            *state.accepted.lock(),
+            Vec::<Message>::new(),
+            "the frame reached the transport after the gate's condition flipped"
+        );
+        assert_eq!(outcome.unwrap(), GatedWrite::Refused);
 
         connection_state.store(ConnectionMode::Closed.as_u8(), Ordering::SeqCst);
         drop(writer_tx);

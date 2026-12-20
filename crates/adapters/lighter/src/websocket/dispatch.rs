@@ -1663,14 +1663,16 @@ impl WsDispatchState {
         self.pending_sendtx.lock().push_back(pending);
     }
 
-    /// The gate the network writer runs immediately before a sendTx frame reaches the socket: the
+    /// The gate the network writer runs at the hand-off of a sendTx frame to the transport: the
     /// one nonce-alarm check on the write path. `nonce` is the frame's first nonce on
     /// `api_key_index`.
     ///
     /// Once the alarm is up, a frame carrying a create, grouped create or modify
     /// (`changes_exposure`) is refused: nothing is written, and the sender gets a definite unsent
-    /// result. The check holds the send queue lock the alarm is latched under, so each frame is
-    /// written before the alarm or refused.
+    /// result. The check and the hand-off (`admit`) both run under the send queue lock the alarm is
+    /// latched under, and the writer waits out transport backpressure before the check, so each
+    /// frame is handed to the transport before the alarm or refused. A frame handed over before the
+    /// alarm is in flight and keeps its recovery.
     ///
     /// A refusal also stops the key's stream at that nonce. Lighter applies a key's nonces
     /// strictly in sequence, so every later frame on the key (a cancel too) depends on the
@@ -1684,10 +1686,18 @@ impl WsDispatchState {
         changes_exposure: bool,
     ) -> WriteGate {
         let dispatch = self.clone();
-        Arc::new(move || dispatch.pass_wire_gate(api_key_index, nonce, changes_exposure))
+        Arc::new(move |admit: &mut dyn FnMut()| {
+            dispatch.pass_wire_gate(api_key_index, nonce, changes_exposure, admit);
+        })
     }
 
-    fn pass_wire_gate(&self, api_key_index: u8, nonce: i64, changes_exposure: bool) -> bool {
+    fn pass_wire_gate(
+        &self,
+        api_key_index: u8,
+        nonce: i64,
+        changes_exposure: bool,
+        admit: &mut dyn FnMut(),
+    ) {
         let _queue = self.pending_sendtx.lock();
         let mut refused_from = self.refused_from.lock();
         if let Some(&first) = refused_from.get(&api_key_index) {
@@ -1695,7 +1705,7 @@ impl WsDispatchState {
                 "{LIGHTER_NONCE_ALARM}: refused a sendTx frame at the socket (api_key_index={api_key_index} \
                  nonce {nonce}) behind refused nonce {first}; nothing was written",
             );
-            return false;
+            return;
         }
         if changes_exposure && self.nonce_stream_ambiguous() {
             log::error!(
@@ -1703,9 +1713,9 @@ impl WsDispatchState {
                  nonce {nonce}); nothing was written",
             );
             refused_from.insert(api_key_index, nonce);
-            return false;
+            return;
         }
-        true
+        admit();
     }
 
     /// Pop a pending entry only when it is the sole possible match.
@@ -7268,19 +7278,34 @@ mod tests {
     /// after that every frame on the key is refused, whatever it carries.
     #[rstest]
     fn the_wire_gate_refuses_exposure_after_the_alarm_and_everything_behind_a_refusal() {
+        let admits = |gate: &WriteGate| {
+            let mut admitted = 0;
+            gate(&mut || admitted += 1);
+            assert!(admitted <= 1, "a gate admits its frame at most once");
+            admitted == 1
+        };
         let state = WsDispatchState::new();
         let early = state.wire_gate(3, 10, true);
         let create = state.wire_gate(3, 12, true);
-        assert!(early(), "before the alarm a create is written");
+        assert!(admits(&early), "before the alarm a create is written");
 
         state.raise_nonce_alarm();
-        assert!(state.wire_gate(3, 11, false)(), "nothing refused yet: a cancel goes");
-        assert!(!create(), "gated before the alarm, refused at the write");
-        assert!(!state.wire_gate(3, 13, false)(), "a cancel behind the refused nonce is refused");
-        assert!(!state.wire_gate(3, 12, false)(), "the refused nonce is not reused either");
-        assert!(state.wire_gate(4, 20, false)(), "per key");
-        assert!(!state.wire_gate(4, 21, true)(), "a create on the other key is refused");
-        assert!(!state.wire_gate(4, 22, false)());
+        assert!(admits(&state.wire_gate(3, 11, false)), "nothing refused yet: a cancel goes");
+        assert!(!admits(&create), "gated before the alarm, refused at the write");
+        assert!(
+            !admits(&state.wire_gate(3, 13, false)),
+            "a cancel behind the refused nonce is refused"
+        );
+        assert!(
+            !admits(&state.wire_gate(3, 12, false)),
+            "the refused nonce is not reused either"
+        );
+        assert!(admits(&state.wire_gate(4, 20, false)), "per key");
+        assert!(
+            !admits(&state.wire_gate(4, 21, true)),
+            "a create on the other key is refused"
+        );
+        assert!(!admits(&state.wire_gate(4, 22, false)));
     }
 
     /// Finishing sets the allocator from the venue with nothing else in flight: a nonce refresh
