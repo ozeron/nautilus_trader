@@ -1251,8 +1251,8 @@ pub(crate) struct WsDispatchState {
     answer_owed: Arc<Mutex<Vec<(u64, String)>>>,
     // Latched once the nonce stream is ambiguous (see [`NonceAlarm`]).
     nonce_alarm: Arc<NonceAlarm>,
-    // Per API key, the lowest nonce the wire gate proved unused (see [`Self::wire_gate`]).
-    unsent_floor: Arc<Mutex<AHashMap<u8, i64>>>,
+    // Per API key, the first nonce the wire gate refused (see [`Self::wire_gate`]).
+    refused_from: Arc<Mutex<AHashMap<u8, i64>>>,
     pub(crate) account_streams_ready: Arc<AccountStreamsReady>,
 }
 
@@ -1611,7 +1611,7 @@ impl WsDispatchState {
             window_accepted: Arc::new(AtomicI64::new(i64::MIN)),
             answer_owed: Arc::new(Mutex::new(Vec::new())),
             nonce_alarm: Arc::new(NonceAlarm::default()),
-            unsent_floor: Arc::new(Mutex::new(AHashMap::new())),
+            refused_from: Arc::new(Mutex::new(AHashMap::new())),
             account_streams_ready: Arc::new(AccountStreamsReady::new()),
         }
     }
@@ -1644,69 +1644,48 @@ impl WsDispatchState {
     }
 
     /// The gate the network writer runs immediately before a sendTx frame reaches the socket: the
-    /// one nonce-alarm check on the write path. `nonce..nonce + count` is the frame's nonce run on
+    /// one nonce-alarm check on the write path. `nonce` is the frame's first nonce on
     /// `api_key_index`.
     ///
     /// Once the alarm is up, a frame carrying a create, grouped create or modify
     /// (`changes_exposure`) is refused: nothing is written, and the sender gets a definite unsent
-    /// result. Every other frame is written (cancels still go). The check holds the send queue
-    /// lock the alarm is latched under, so each frame is written before the alarm or refused.
+    /// result. The check holds the send queue lock the alarm is latched under, so each frame is
+    /// written before the alarm or refused.
     ///
-    /// A refused frame also lowers the key's unsent floor to its first nonce. A key's
-    /// transactions are written in nonce order, and each holds its turn until its write returns,
-    /// so neither that nonce nor any above it has reached the socket: the venue has not used
-    /// them. A later cancel is signed down onto the floor ([`Self::unsent_floor_below`]) instead
-    /// of waiting behind a gap the venue would refuse it for. A frame written at the floor
-    /// raises it past its run. A frame written above the floor leaves it: the venue refuses that
-    /// frame for the gap, so those nonces stay unused. The stream below the floor may stay
-    /// ambiguous (that is what raised the alarm); then the venue may refuse the cancel as well,
-    /// and the fenced closer, which owns an ambiguous stream, takes custody.
+    /// A refusal also stops the key's stream at that nonce. Lighter applies a key's nonces
+    /// strictly in sequence, so every later frame on the key (a cancel too) depends on the
+    /// refused nonce: it is refused unsent as well, never signed again onto other nonces. Cancels
+    /// go as long as nothing before them was refused. After the alarm the session stops and the
+    /// fenced closer cancels everything, so a cancel stranded behind a refused create is safe.
     pub(crate) fn wire_gate(
         &self,
         api_key_index: u8,
         nonce: i64,
-        count: usize,
         changes_exposure: bool,
     ) -> WriteGate {
         let dispatch = self.clone();
-        let count = i64::try_from(count).expect("a sendTx frame holds a handful of transactions");
-        Arc::new(move || dispatch.pass_wire_gate(api_key_index, nonce, count, changes_exposure))
+        Arc::new(move || dispatch.pass_wire_gate(api_key_index, nonce, changes_exposure))
     }
 
-    fn pass_wire_gate(
-        &self,
-        api_key_index: u8,
-        nonce: i64,
-        count: i64,
-        changes_exposure: bool,
-    ) -> bool {
+    fn pass_wire_gate(&self, api_key_index: u8, nonce: i64, changes_exposure: bool) -> bool {
         let _queue = self.pending_sendtx.lock();
-        let mut floor = self.unsent_floor.lock();
+        let mut refused_from = self.refused_from.lock();
+        if let Some(&first) = refused_from.get(&api_key_index) {
+            log::error!(
+                "{LIGHTER_NONCE_ALARM}: refused a sendTx frame at the socket (api_key_index={api_key_index} \
+                 nonce {nonce}) behind refused nonce {first}; nothing was written",
+            );
+            return false;
+        }
         if changes_exposure && self.nonce_stream_ambiguous() {
             log::error!(
                 "{LIGHTER_NONCE_ALARM}: refused a sendTx frame at the socket (api_key_index={api_key_index} \
-                 nonces {nonce}..{}); nothing was written",
-                nonce + count,
+                 nonce {nonce}); nothing was written",
             );
-            let lowest = floor.entry(api_key_index).or_insert(nonce);
-            *lowest = (*lowest).min(nonce);
+            refused_from.insert(api_key_index, nonce);
             return false;
         }
-        if floor.get(&api_key_index) == Some(&nonce) {
-            floor.insert(api_key_index, nonce + count);
-        }
         true
-    }
-
-    /// The nonce a transaction signed at `nonce` on `api_key_index` must be signed down onto, at
-    /// its turn, because the wire gate refused frames below it (see [`Self::wire_gate`]); `None`
-    /// when its own nonce stands.
-    pub(crate) fn unsent_floor_below(&self, api_key_index: u8, nonce: i64) -> Option<i64> {
-        self.unsent_floor
-            .lock()
-            .get(&api_key_index)
-            .copied()
-            .filter(|floor| *floor < nonce)
     }
 
     /// Pop a pending entry only when it is the sole possible match.
@@ -7252,28 +7231,23 @@ mod tests {
     }
 
     /// The wire gate is evaluated when the writer reaches the frame: a create gated before the
-    /// alarm and written after it is refused, and its nonce becomes the key's unsent floor. A
-    /// cancel always passes; written at the floor it raises it, written above it leaves it.
+    /// alarm and written after it is refused. A cancel goes until a frame on its key is refused;
+    /// after that every frame on the key is refused, whatever it carries.
     #[rstest]
-    fn the_wire_gate_refuses_exposure_after_the_alarm_and_tracks_the_unsent_floor() {
+    fn the_wire_gate_refuses_exposure_after_the_alarm_and_everything_behind_a_refusal() {
         let state = WsDispatchState::new();
-        let early = state.wire_gate(3, 10, 1, true);
-        let create = state.wire_gate(3, 11, 1, true);
+        let early = state.wire_gate(3, 10, true);
+        let create = state.wire_gate(3, 12, true);
         assert!(early(), "before the alarm a create is written");
-        assert_eq!(state.unsent_floor_below(3, 12), None);
 
         state.raise_nonce_alarm();
+        assert!(state.wire_gate(3, 11, false)(), "nothing refused yet: a cancel goes");
         assert!(!create(), "gated before the alarm, refused at the write");
-        assert!(!state.wire_gate(3, 12, 2, true)(), "a batch with a create is refused whole");
-        assert_eq!(state.unsent_floor_below(3, 13), Some(11));
-        assert_eq!(state.unsent_floor_below(3, 11), None, "at the floor its own nonce stands");
-        assert_eq!(state.unsent_floor_below(4, 13), None, "per key");
-
-        assert!(state.wire_gate(3, 13, 1, false)(), "above the floor: written, the floor stays");
-        assert_eq!(state.unsent_floor_below(3, 14), Some(11));
-        assert!(state.wire_gate(3, 11, 2, false)(), "cancels signed onto the floor go");
-        assert_eq!(state.unsent_floor_below(3, 14), Some(13));
-        assert_eq!(state.unsent_floor_below(3, 13), None);
+        assert!(!state.wire_gate(3, 13, false)(), "a cancel behind the refused nonce is refused");
+        assert!(!state.wire_gate(3, 12, false)(), "the refused nonce is not reused either");
+        assert!(state.wire_gate(4, 20, false)(), "per key");
+        assert!(!state.wire_gate(4, 21, true)(), "a create on the other key is refused");
+        assert!(!state.wire_gate(4, 22, false)());
     }
 
     /// Finishing sets the allocator from the venue with nothing else in flight: a nonce refresh
