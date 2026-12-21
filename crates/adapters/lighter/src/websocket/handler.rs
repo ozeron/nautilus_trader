@@ -248,9 +248,9 @@ impl Debug for HandlerCommand {
 /// Subscribe dispatch is gated by a closed-loop inflight count: the venue caps
 /// unacknowledged client messages per connection, and acknowledgement latency
 /// is multi-second, so queued subscribes are held back until acks free a slot.
-/// A non-book subscribe write is a polled future (`subscribe_send`), one at a
-/// time in queue order, so waiting for message-bucket capacity never stops the
-/// handler from receiving and stamping inbound frames.
+/// Non-book subscribe writes are prepared futures (`subscribe_sends`) that the
+/// select polls head first, so waiting for message-bucket capacity never stops
+/// the handler from receiving and stamping inbound frames.
 pub(super) struct FeedHandler {
     clock: &'static AtomicTime,
     signal: Arc<AtomicBool>,
@@ -266,7 +266,7 @@ pub(super) struct FeedHandler {
     inflight_subs: AHashMap<Ustr, u64>,
     subscription_attempts: AHashMap<Ustr, SubscriptionAttempt>,
     subscription_retries: FuturesUnordered<SubscriptionRetry>,
-    subscribe_send: Option<SubscribeSend>,
+    subscribe_sends: VecDeque<SubscribeSend>,
     ignored_completions: AHashMap<Ustr, CompletionKind>,
     next_subscription_generation: u64,
     instruments: Arc<DashMap<i64, InstrumentAny>>,
@@ -282,24 +282,28 @@ type SubscriptionRetry = Pin<Box<dyn Future<Output = (Ustr, u64)> + Send + Sync 
 type SubscribeSendFuture =
     Pin<Box<dyn Future<Output = Result<(), String>> + Send + Sync + 'static>>;
 
-/// The non-book subscribe write in progress and the inflight slot it holds.
+/// A dispatched non-book subscribe write and the inflight slot it holds.
 ///
-/// The write is bound to the connection epoch current at dispatch, so it is
-/// never replayed onto a replacement socket. The handler drops it as soon as
-/// `(topic, generation)` no longer owns its slot (reconnect, unsubscribe, retry,
-/// failure); a write still waiting for bucket capacity then never happens.
+/// The payload (and its auth) is fixed at dispatch, exactly when the inline
+/// write used to start. The write is bound to the connection epoch current at
+/// dispatch, so it is never replayed onto a replacement socket. The handler
+/// drops it as soon as `(topic, generation)` no longer owns its slot (reconnect,
+/// unsubscribe, retry, failure); a write still waiting for bucket capacity then
+/// never happens.
 struct SubscribeSend {
     topic: Ustr,
     generation: u64,
     send: SubscribeSendFuture,
 }
 
+// Polls only the head: writes reach the wire, and take bucket tokens, in
+// dispatch order, as the inline awaits did.
 fn poll_subscribe_send(
-    slot: &mut Option<SubscribeSend>,
+    sends: &mut VecDeque<SubscribeSend>,
 ) -> impl Future<Output = Result<(), String>> + '_ {
-    // Only polled behind the `is_some` select precondition
-    std::future::poll_fn(move |cx| match slot {
-        Some(active) => active.send.as_mut().poll(cx),
+    // Only polled behind the non-empty select precondition
+    std::future::poll_fn(move |cx| match sends.front_mut() {
+        Some(head) => head.send.as_mut().poll(cx),
         None => Poll::Pending,
     })
 }
@@ -401,7 +405,7 @@ impl FeedHandler {
             inflight_subs: AHashMap::new(),
             subscription_attempts: AHashMap::new(),
             subscription_retries: FuturesUnordered::new(),
-            subscribe_send: None,
+            subscribe_sends: VecDeque::new(),
             ignored_completions: AHashMap::new(),
             next_subscription_generation: 1,
             instruments: Arc::default(),
@@ -786,8 +790,8 @@ impl FeedHandler {
                 {
                     self.queue_subscription_retry(topic, generation);
                 }
-                result = poll_subscribe_send(&mut self.subscribe_send),
-                    if self.subscribe_send.is_some() =>
+                result = poll_subscribe_send(&mut self.subscribe_sends),
+                    if !self.subscribe_sends.is_empty() =>
                 {
                     self.complete_subscribe_send(result);
                 }
@@ -904,12 +908,12 @@ impl FeedHandler {
 
     // Non-blocking count check, not a permit await: this task also drains the
     // acks that free slots, so awaiting a permit here would deadlock. Writes are
-    // started, never awaited here: the select polls `subscribe_send` beside the
-    // inbound frames. One write at a time keeps queue order on the wire.
+    // queued, never awaited here: the select polls `subscribe_sends` beside the
+    // inbound frames.
     fn pump_pending_subscribes(&mut self) {
         self.retire_stale_subscribe_send();
 
-        while self.subscribe_send.is_none() && self.inflight_subs.len() < SUBSCRIBE_INFLIGHT_MAX {
+        while self.inflight_subs.len() < SUBSCRIBE_INFLIGHT_MAX {
             let Some((topic, generation)) = self.pending_subs.pop_front() else {
                 break;
             };
@@ -931,13 +935,11 @@ impl FeedHandler {
             }
 
             match self.subscribe_send_future(channel, auth) {
-                Ok(send) => {
-                    self.subscribe_send = Some(SubscribeSend {
-                        topic,
-                        generation,
-                        send,
-                    });
-                }
+                Ok(send) => self.subscribe_sends.push_back(SubscribeSend {
+                    topic,
+                    generation,
+                    send,
+                }),
                 Err(message) => self.schedule_subscription_retry(topic, generation, &message),
             }
         }
@@ -947,18 +949,16 @@ impl FeedHandler {
     // retry, failure, completion) runs before the next pump, so a write whose
     // generation lost its slot is dropped before it is polled again.
     fn retire_stale_subscribe_send(&mut self) {
-        if self.subscribe_send.as_ref().is_some_and(|active| {
-            self.inflight_subs.get(&active.topic) != Some(&active.generation)
-        }) {
-            self.subscribe_send = None;
-        }
+        let inflight = &self.inflight_subs;
+        self.subscribe_sends
+            .retain(|send| inflight.get(&send.topic) == Some(&send.generation));
     }
 
     fn complete_subscribe_send(&mut self, result: Result<(), String>) {
         let active = self
-            .subscribe_send
-            .take()
-            .expect("completed subscribe send was not active");
+            .subscribe_sends
+            .pop_front()
+            .expect("completed subscribe send was not queued");
 
         if let Err(message) = result {
             self.schedule_subscription_retry(active.topic, active.generation, &message);
@@ -1232,8 +1232,8 @@ impl FeedHandler {
 
         self.pending_subs.clear();
         self.inflight_subs.clear();
-        // The old connection's write must not reach the new socket
-        self.subscribe_send = None;
+        // The old connection's writes must not reach the new socket
+        self.subscribe_sends.clear();
         // Completion frames from the old connection must not be applied to -
         // or swallowed from - the new connection.
         self.ignored_completions.clear();
