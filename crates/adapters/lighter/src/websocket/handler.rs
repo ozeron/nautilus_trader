@@ -5800,6 +5800,41 @@ mod tests {
             .expect("timed out waiting for the next socket write")
         }
 
+        // Runs the handler until `done` holds, accepting whatever it emits on the way
+        async fn drive_until(&mut self, done: impl Fn(&FeedHandler) -> bool) {
+            let handler = &mut self.handler;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !done(handler) {
+                    tokio::select! {
+                        biased;
+                        message = handler.next() => assert!(message.is_some(), "handler stopped"),
+                        () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out driving the handler");
+        }
+
+        // Queues one subscribe write held behind an empty message bucket, on its last retry
+        fn queue_write_on_last_retry(
+            &mut self,
+        ) -> (Ustr, tokio::sync::oneshot::Receiver<Result<(), String>>) {
+            self.exhaust_message_bucket();
+            let waiter_rx = self.subscribe(0);
+            self.poll_handler_once();
+
+            let topic = Ustr::from("trade:0");
+            assert_eq!(self.handler.subscribe_sends.len(), 1);
+            assert_eq!(self.handler.subscribe_sends[0].topic, topic);
+            self.handler
+                .subscription_attempts
+                .get_mut(&topic)
+                .unwrap()
+                .retries = SUBSCRIBE_RETRY_MAX;
+            (topic, waiter_rx)
+        }
+
         async fn close(self) {
             if let Some(client) = &self.handler.inner {
                 client.disconnect().await;
@@ -6004,6 +6039,135 @@ mod tests {
         assert_eq!(socket.handler.subscription_attempts[&failed].retries, 1);
         assert!(socket.written_rx.try_recv().is_err());
         assert!(failed_rx.try_recv().is_err());
+
+        socket.close().await;
+    }
+
+    // A write refused with `ConnectionChanged` never reached the venue, and the replacement's
+    // `RECONNECTED` sentinel requeues every attempt with a fresh budget. On its last retry the
+    // refusal must therefore neither fail the waiter nor drop the attempt (the client would
+    // then forget the topic before the sentinel restores it). The sentinel restores the topic
+    // with one write on the new socket, and the venue ack answers the original waiter.
+    #[tokio::test]
+    async fn connection_changed_on_last_retry_keeps_topic_for_reconnect_restore() {
+        let mut socket = LiveSocket::connect().await;
+        let (topic, mut waiter_rx) = socket.queue_write_on_last_retry();
+        let old_generation = socket.handler.inflight_subs[&topic];
+
+        // The write is bound to the old epoch; hold the sentinel so only the write fails
+        let (_, sentinel) = socket.reconnect_and_hold_sentinel().await;
+        socket
+            .drive_until(|handler| handler.subscribe_sends.is_empty())
+            .await;
+
+        assert!(
+            waiter_rx.try_recv().is_err(),
+            "waiter answered before the reconnect"
+        );
+        let attempt = &socket.handler.subscription_attempts[&topic];
+        assert_eq!(attempt.retries, SUBSCRIBE_RETRY_MAX);
+        assert_ne!(attempt.generation, old_generation);
+        let parked_generation = attempt.generation;
+        assert!(!socket.handler.inflight_subs.contains_key(&topic));
+        assert!(socket.written_rx.try_recv().is_err());
+
+        let new_epoch = sentinel.0;
+        socket.raw_tx.send(sentinel).unwrap();
+        socket
+            .drive_until(|handler| handler.inflight_subs.contains_key(&topic))
+            .await;
+        let restored_generation = socket.handler.inflight_subs[&topic];
+        assert_ne!(restored_generation, parked_generation);
+        assert_eq!(socket.handler.subscription_attempts[&topic].retries, 0);
+
+        let written = socket.drive_until_written().await;
+        assert_eq!(written, (1, subscribe_frame(0)));
+
+        // The parked backoff timer belongs to a retired generation and requeues nothing
+        socket
+            .handler
+            .queue_subscription_retry(topic, parked_generation);
+        assert!(socket.handler.pending_subs.is_empty());
+
+        socket
+            .raw_tx
+            .send((
+                new_epoch,
+                Message::Text(r#"{"type":"subscribed","channel":"trade:0"}"#.into()),
+            ))
+            .unwrap();
+        socket
+            .drive_until(|handler| !handler.subscription_attempts.contains_key(&topic))
+            .await;
+
+        assert_eq!(waiter_rx.try_recv(), Ok(Ok(())));
+        assert!(socket.handler.inflight_subs.is_empty());
+        assert!(socket.handler.subscribe_sends.is_empty());
+        assert!(socket.written_rx.try_recv().is_err());
+
+        socket.close().await;
+    }
+
+    // Without a sentinel (the client closes instead of reconnecting) the uncharged retry runs
+    // against the closed client, which is a charged failure: the waiter is answered with an
+    // error after the real attempt count, and no slot, write or retry is left behind.
+    #[tokio::test]
+    async fn connection_changed_on_last_retry_fails_once_client_closes_without_sentinel() {
+        let mut socket = LiveSocket::connect().await;
+        let (topic, mut waiter_rx) = socket.queue_write_on_last_retry();
+
+        let (_, _withheld_sentinel) = socket.reconnect_and_hold_sentinel().await;
+        socket
+            .drive_until(|handler| handler.subscribe_sends.is_empty())
+            .await;
+        assert!(waiter_rx.try_recv().is_err());
+        assert!(socket.handler.subscription_attempts.contains_key(&topic));
+
+        socket.client().disconnect().await;
+        // The retry backoff on the last attempt is seconds long; let the clock skip it
+        tokio::time::pause();
+        socket
+            .drive_until(|handler| !handler.subscription_attempts.contains_key(&topic))
+            .await;
+
+        let answer = waiter_rx.try_recv().expect("waiter was not answered");
+        let message = answer.expect_err("subscription did not fail");
+        let prefix = format!(
+            "subscription trade:0 failed after {} attempts:",
+            SUBSCRIBE_RETRY_MAX + 1
+        );
+        assert!(message.starts_with(&prefix), "{message}");
+        assert!(socket.handler.inflight_subs.is_empty());
+        assert!(socket.handler.pending_subs.is_empty());
+        assert!(socket.handler.subscribe_sends.is_empty());
+        assert!(socket.handler.subscription_retries.is_empty());
+        assert!(socket.written_rx.try_recv().is_err());
+
+        socket.close().await;
+    }
+
+    // Any other write failure on the last retry is a genuine exhausted failure, answered at once
+    #[tokio::test]
+    async fn closed_client_on_last_retry_fails_waiter_at_once() {
+        let mut socket = LiveSocket::connect().await;
+        let (topic, mut waiter_rx) = socket.queue_write_on_last_retry();
+
+        socket.client().disconnect().await;
+        socket
+            .drive_until(|handler| handler.subscribe_sends.is_empty())
+            .await;
+
+        let answer = waiter_rx.try_recv().expect("waiter was not answered");
+        let message = answer.expect_err("subscription did not fail");
+        let prefix = format!(
+            "subscription trade:0 failed after {} attempts:",
+            SUBSCRIBE_RETRY_MAX + 1
+        );
+        assert!(message.starts_with(&prefix), "{message}");
+        assert!(!socket.handler.subscription_attempts.contains_key(&topic));
+        assert!(socket.handler.inflight_subs.is_empty());
+        assert!(socket.handler.subscription_retries.is_empty());
+        assert!(socket.written_rx.try_recv().is_err());
 
         socket.close().await;
     }
