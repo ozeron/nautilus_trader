@@ -280,7 +280,7 @@ pub(super) struct FeedHandler {
 type SubscriptionRetry = Pin<Box<dyn Future<Output = (Ustr, u64)> + Send + Sync + 'static>>;
 
 type SubscribeSendFuture =
-    Pin<Box<dyn Future<Output = Result<(), String>> + Send + Sync + 'static>>;
+    Pin<Box<dyn Future<Output = Result<(), LighterWsError>> + Send + Sync + 'static>>;
 
 /// A dispatched non-book subscribe write and the inflight slot it holds.
 ///
@@ -300,7 +300,7 @@ struct SubscribeSend {
 // dispatch order, as the inline awaits did.
 fn poll_subscribe_send(
     sends: &mut VecDeque<SubscribeSend>,
-) -> impl Future<Output = Result<(), String>> + '_ {
+) -> impl Future<Output = Result<(), LighterWsError>> + '_ {
     // Only polled behind the non-empty select precondition
     std::future::poll_fn(move |cx| match sends.front_mut() {
         Some(head) => head.send.as_mut().poll(cx),
@@ -526,7 +526,7 @@ impl FeedHandler {
     // synchronously, as before.
     fn subscribe_send_future(
         &self,
-        channel: LighterWsChannel,
+        channel: &LighterWsChannel,
         auth: Option<SecretString>,
     ) -> Result<SubscribeSendFuture, String> {
         let topic = channel.topic_key();
@@ -589,10 +589,10 @@ impl FeedHandler {
                 .execute()
                 .await;
 
-            result.map_err(|e| {
+            if let Err(e) = &result {
                 log::error!("Error subscribing to {topic}: {e}");
-                e.to_string()
-            })
+            }
+            result
         }))
     }
 
@@ -932,7 +932,7 @@ impl FeedHandler {
                 continue;
             }
 
-            match self.subscribe_send_future(channel, auth) {
+            match self.subscribe_send_future(&channel, auth) {
                 Ok(send) => self.subscribe_sends.push_back(SubscribeSend {
                     topic,
                     generation,
@@ -952,15 +952,25 @@ impl FeedHandler {
             .retain(|send| inflight.get(&send.topic) == Some(&send.generation));
     }
 
-    fn complete_subscribe_send(&mut self, result: Result<(), String>) {
+    fn complete_subscribe_send(&mut self, result: Result<(), LighterWsError>) {
         let active = self
             .subscribe_sends
             .pop_front()
             .expect("completed subscribe send was not queued");
 
-        if let Err(message) = result {
-            self.schedule_subscription_retry(active.topic, active.generation, &message);
-        }
+        let Err(e) = result else {
+            return;
+        };
+
+        // The writer refuses a write bound to a replaced (or reconnecting) socket before it
+        // reaches the wire. That socket's `RECONNECTED` sentinel requeues every attempt with
+        // a fresh budget, so charging the refusal could exhaust the budget and drop the topic
+        // just before the sentinel restores it. Retry without charging instead: if the
+        // sentinel arrives first it retires this retry's generation, and if the client closes
+        // instead, the retry fails against it and is charged. Every refusal needs a socket
+        // change, so the uncharged retries are bounded by the reconnects.
+        let charged = !matches!(e, LighterWsError::Transport(SendError::ConnectionChanged));
+        self.retry_subscription(active.topic, active.generation, &e.to_string(), charged);
     }
 
     fn queue_subscribe(
@@ -1137,6 +1147,11 @@ impl FeedHandler {
     }
 
     fn schedule_subscription_retry(&mut self, topic: Ustr, generation: u64, message: &str) {
+        self.retry_subscription(topic, generation, message, true);
+    }
+
+    // `charged = false` keeps the attempt count (and its backoff step) unchanged
+    fn retry_subscription(&mut self, topic: Ustr, generation: u64, message: &str, charged: bool) {
         if self.inflight_subs.get(&topic) != Some(&generation) {
             return;
         }
@@ -1162,13 +1177,16 @@ impl FeedHandler {
         }
 
         attempt.fold_pending_auth();
-        if attempt.retries >= SUBSCRIBE_RETRY_MAX {
-            self.fail_subscription_attempt(topic, message);
-            return;
+        if charged {
+            if attempt.retries >= SUBSCRIBE_RETRY_MAX {
+                self.fail_subscription_attempt(topic, message);
+                return;
+            }
+
+            attempt.retries += 1;
         }
 
-        attempt.retries += 1;
-        let retry = attempt.retries;
+        let retry = attempt.retries.max(1);
         let next_generation = self.take_subscription_generation();
         let attempt = self
             .subscription_attempts
@@ -5968,8 +5986,9 @@ mod tests {
 
     // A dispatched write that fails after dispatch (here the socket was replaced before the
     // write, so the writer refuses it with `ConnectionChanged`) frees its slot at once for the
-    // next queued subscribe and retries under a new generation after backoff. Unlike the
-    // synchronous no-client failure, the write was queued in `subscribe_sends` first.
+    // next queued subscribe and retries under a new generation after backoff. The refusal is
+    // not charged to the retry budget. Unlike the synchronous no-client failure, the write was
+    // queued in `subscribe_sends` first.
     #[tokio::test]
     async fn async_send_failure_releases_slot_and_retries_under_new_generation() {
         let mut socket = LiveSocket::connect().await;
@@ -6008,7 +6027,7 @@ mod tests {
         assert!(socket.handler.inflight_subs.contains_key(&next));
         assert!(!socket.handler.inflight_subs.contains_key(&failed));
         let attempt = &socket.handler.subscription_attempts[&failed];
-        assert_eq!(attempt.retries, 1);
+        assert_eq!(attempt.retries, 0);
         assert_ne!(attempt.generation, failed_generation);
         let retry_generation = attempt.generation;
         let retry_queued = socket.handler.subscription_retries.len()
@@ -6036,7 +6055,7 @@ mod tests {
             socket.handler.inflight_subs.get(&failed),
             Some(&retry_generation)
         );
-        assert_eq!(socket.handler.subscription_attempts[&failed].retries, 1);
+        assert_eq!(socket.handler.subscription_attempts[&failed].retries, 0);
         assert!(socket.written_rx.try_recv().is_err());
         assert!(failed_rx.try_recv().is_err());
 
