@@ -5648,16 +5648,19 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (written_tx, written_rx) = tokio::sync::mpsc::unbounded_channel();
+
             let server = tokio::spawn(async move {
                 let mut connections = 0_usize;
                 while let Ok((socket, _)) = listener.accept().await {
                     let index = connections;
                     connections += 1;
                     let written_tx = written_tx.clone();
+
                     tokio::spawn(async move {
                         let Ok(mut socket) = tokio_tungstenite::accept_async(socket).await else {
                             return;
                         };
+
                         while let Some(Ok(message)) = socket.next().await {
                             if let Message::Text(text) = message {
                                 let payload = serde_json::from_str(text.as_str()).unwrap();

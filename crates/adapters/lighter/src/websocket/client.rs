@@ -2194,6 +2194,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+
             loop {
                 tokio::select! {
                     message = socket.next() => match message {
@@ -2294,6 +2295,7 @@ mod tests {
                 .unwrap();
             sent.push(payload);
         }
+
         for (market_index, payload) in sent.iter().take(3).enumerate() {
             assert_eq!(
                 payload,
