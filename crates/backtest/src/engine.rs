@@ -95,6 +95,12 @@ use crate::{
 };
 
 const CALLBACK_DRAIN_BUDGET: usize = 1024;
+
+/// A replay-only market adapter, called before the exchange matches (see
+/// [`BacktestEngine::set_before_match`]).
+type BeforeMatch =
+    dyn Fn(&mut SimulatedExchange, UnixNanos, Option<DataRef<'_>>) -> anyhow::Result<()>;
+
 const SKIPPED_PRECISION_MISMATCH: &str = "execution.skipped_precision_mismatch";
 #[cfg(feature = "streaming")]
 const CATALOG_READ_TIMEOUT: Duration = Duration::from_secs(120);
@@ -112,6 +118,7 @@ const CATALOG_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// - Strategy and portfolio performance analysis.
 /// - Transition from backtesting to live trading.
 pub struct BacktestEngine {
+    before_match: Option<Box<BeforeMatch>>,
     kernel: NautilusKernel,
     instance_id: UUID4,
     config: BacktestEngineConfig,
@@ -160,6 +167,16 @@ impl Debug for BacktestEngine {
 }
 
 impl BacktestEngine {
+    /// Install a replay-only market adapter. It must restore the exchange
+    /// book as of the supplied time before the exchange can match orders.
+    pub fn set_before_match(
+        &mut self,
+        f: impl Fn(&mut SimulatedExchange, UnixNanos, Option<DataRef<'_>>) -> anyhow::Result<()>
+        + 'static,
+    ) {
+        self.before_match = Some(Box::new(f));
+    }
+
     /// Create a new [`BacktestEngine`] instance.
     ///
     /// # Errors
@@ -202,6 +219,7 @@ impl BacktestEngine {
             has_data: AHashSet::new(),
             has_book_data: AHashSet::new(),
             has_book_processed: AHashSet::new(),
+            before_match: None,
             data_iterator: BacktestDataIterator::new(),
             replay_observer: None,
             data_len: 0,
@@ -1148,6 +1166,11 @@ impl BacktestEngine {
                 data = self.data_iterator.peek().expect("replay row exists");
             }
 
+            if let Some(hook) = &self.before_match
+                && let Some(ex) = self.venues.get(&data.instrument_id().venue)
+            {
+                hook(&mut ex.borrow_mut(), ts_init, Some(data))?;
+            }
             Self::route_data_to_exchange(
                 &self.venues,
                 &mut self.has_book_processed,
@@ -2571,6 +2594,9 @@ impl BacktestEngine {
 
             for venue_id in &active_venues {
                 let mut exchange = self.venues[venue_id].borrow_mut();
+                if let Some(hook) = &self.before_match {
+                    hook(&mut exchange, ts_now, None)?;
+                }
                 exchange.process_for_scope(ts_now, settlement_scope);
             }
 
