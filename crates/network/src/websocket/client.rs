@@ -2306,7 +2306,7 @@ impl WebSocketClientInner {
             }
             std::task::ready!(writer.poll_flush_unpin(cx))?;
             let mut started: Option<Poll<Result<(), TransportError>>> = None;
-            gate(&mut || {
+            let refusal = gate(&mut || {
                 if let Some(frame) = message.take() {
                     started = Some(match writer.start_send_unpin(frame) {
                         Ok(()) => writer.poll_flush_unpin(cx),
@@ -2315,8 +2315,16 @@ impl WebSocketClientInner {
                 }
             });
             match started {
-                None => Poll::Ready(Ok(GatedWrite::Refused)),
+                None => Poll::Ready(Ok(GatedWrite::Refused(refusal.unwrap_or_else(|| {
+                    "the write gate refused the message without a reason".to_string()
+                })))),
                 Some(flush) => {
+                    if let Some(reason) = refusal {
+                        // The message went: report the truth, and the gate's contract breach.
+                        log::error!(
+                            "A write gate admitted a message and also refused it: {reason}"
+                        );
+                    }
                     handed_off = true;
                     flush.map_ok(|()| GatedWrite::Written)
                 }
@@ -3557,7 +3565,7 @@ impl WebSocketClient {
     /// [`Self::send_text_on_connection`] behind `gate`, which the writer task runs after the
     /// connection-ownership check, once the transport has drained, atomically with the hand-off
     /// (see [`WriteGate`]). When it refuses, nothing is written and the result is
-    /// `Ok(GatedWrite::Refused)`: a definite unsent outcome.
+    /// `Ok(GatedWrite::Refused(reason))`: a definite unsent outcome.
     ///
     /// # Errors
     ///
@@ -10350,8 +10358,11 @@ mod rust_tests {
             None,
         );
 
-        let refuse: WriteGate = Arc::new(|_admit: &mut dyn FnMut()| {});
-        let allow: WriteGate = Arc::new(|admit: &mut dyn FnMut()| admit());
+        let refuse: WriteGate = Arc::new(|_admit: &mut dyn FnMut()| Some("closed".to_string()));
+        let allow: WriteGate = Arc::new(|admit: &mut dyn FnMut()| {
+            admit();
+            None
+        });
         let (refused_tx, refused_rx) = tokio::sync::oneshot::channel();
         let (written_tx, written_rx) = tokio::sync::oneshot::channel();
         writer_tx
@@ -10379,7 +10390,7 @@ mod rust_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(refused.unwrap(), GatedWrite::Refused);
+        assert_eq!(refused.unwrap(), GatedWrite::Refused("closed".to_string()));
         assert_eq!(written.unwrap(), GatedWrite::Written);
         assert_eq!(*recorded.lock(), vec![Message::text("written")]);
 
@@ -10418,9 +10429,11 @@ mod rust_tests {
         let gate_alarm = Arc::clone(&alarm);
         let gate: WriteGate = Arc::new(move |admit: &mut dyn FnMut()| {
             let alarm = gate_alarm.lock();
-            if !*alarm {
-                admit();
+            if *alarm {
+                return Some("alarm".to_string());
             }
+            admit();
+            None
         });
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         writer_tx
@@ -10446,7 +10459,7 @@ mod rust_tests {
             Vec::<Message>::new(),
             "the frame reached the transport after the gate's condition flipped"
         );
-        assert_eq!(outcome.unwrap(), GatedWrite::Refused);
+        assert_eq!(outcome.unwrap(), GatedWrite::Refused("alarm".to_string()));
 
         connection_state.store(ConnectionMode::Closed.as_u8(), Ordering::SeqCst);
         drop(writer_tx);

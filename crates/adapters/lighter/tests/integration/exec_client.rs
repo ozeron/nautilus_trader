@@ -5116,6 +5116,91 @@ async fn test_create_in_flight_to_the_writer_at_the_nonce_alarm_is_not_written()
     client.disconnect().await.expect("disconnect");
 }
 
+/// The owner refuses new exposure while a signed create is held on its send path (between the
+/// client and the network writer), through the public message-bus endpoint a strategy or actor on
+/// the node uses. The create never reaches the venue: it is rejected as never sent with the
+/// owner's reason and its nonce goes back. The nonce stream stays clean, and a cancel signed
+/// afterwards still goes.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_create_held_on_its_send_path_is_refused_once_the_owner_refuses_exposure() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    let order = make_limit_order(
+        "O-HELD-AT-OWNER-LATCH",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    let plan = client.prepare_create_order_plan(&order, None).unwrap();
+    let context = client
+        .fanout_dispatch_context(client.credential.as_ref().unwrap())
+        .unwrap();
+    let prepared = context.sign_create_order(&plan).unwrap();
+    let sent = state.send_txs().await.len();
+
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    context
+        .ws_client
+        .intercept_next_send_tx_for_test(move || {
+            held_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        })
+        .await;
+    let latch = async {
+        held_rx.await.unwrap();
+        nautilus_common::msgbus::send_any(
+            crate::execution::lighter_refuse_exposure_endpoint(client_id()),
+            &crate::execution::RefuseNewExposure {
+                reason: "session loss".to_string(),
+            },
+        );
+        go_tx.send(()).unwrap();
+    };
+    tokio::join!(context.send_create_order(prepared), latch);
+
+    let submitted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(submitted, Some(OrderEventAny::Submitted(_))),
+        "{submitted:?}"
+    );
+    match next_order_event(&mut rx, Duration::from_secs(2)).await {
+        Some(OrderEventAny::Rejected(r)) => {
+            assert_eq!(r.client_order_id, order.client_order_id());
+            assert!(
+                r.reason.contains("LIGHTER_EXPOSURE_REFUSED: session loss"),
+                "{}",
+                r.reason
+            );
+        }
+        other => panic!("expected OrderRejected, was {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(state.send_txs().await.len(), sent, "nothing reaches the venue");
+    assert_eq!(client.dispatch.pending_sendtx_len(), 0);
+    assert!(!client.dispatch.nonce_stream_ambiguous());
+    assert_eq!(next_issued_nonce(&client), TEST_NEXT_NONCE, "its nonce went back");
+
+    let cancel = context
+        .sign_cancel_order(&resting_cancel_plan(order.instrument_id()))
+        .unwrap();
+    assert_eq!(cancel.nonce, TEST_NEXT_NONCE);
+    context.send_cancel_order(cancel, false).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        state.send_txs().await.len(),
+        sent + 1,
+        "a cancel still goes after the latch"
+    );
+    client.disconnect().await.expect("disconnect");
+}
+
 /// A batch of a create at N and a cancel at N + 1, in flight to the writer when the nonce alarm
 /// is latched: the whole frame is refused at the socket and nothing reaches the venue. The create
 /// is rejected as never sent; the cancel is not signed again onto N (the fenced closer cancels

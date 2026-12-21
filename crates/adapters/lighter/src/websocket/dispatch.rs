@@ -73,7 +73,7 @@ use crate::{
         enums::{LighterOrderType, LighterTimeInForce},
         symbol::MarketRegistry,
     },
-    execution::LIGHTER_NONCE_ALARM,
+    execution::{LIGHTER_EXPOSURE_REFUSED, LIGHTER_NONCE_ALARM},
     http::{
         client::{LIGHTER_REST_PAGE_SIZE, LighterHttpClient},
         models::LighterOrder,
@@ -1251,8 +1251,11 @@ pub(crate) struct WsDispatchState {
     answer_owed: Arc<Mutex<Vec<(u64, String)>>>,
     // Latched once the nonce stream is ambiguous (see [`NonceAlarm`]).
     nonce_alarm: Arc<NonceAlarm>,
-    // Per API key, the first nonce the wire gate refused (see [`Self::wire_gate`]).
+    // Per API key, the first nonce the wire gate refused on the nonce alarm (see
+    // [`Self::wire_gate`]).
     refused_from: Arc<Mutex<AHashMap<u8, i64>>>,
+    // The owner's reason for refusing new exposure, once set (see [`Self::refuse_new_exposure`]).
+    exposure_refused: Arc<Mutex<Option<String>>>,
     pub(crate) account_streams_ready: Arc<AccountStreamsReady>,
 }
 
@@ -1632,6 +1635,7 @@ impl WsDispatchState {
             answer_owed: Arc::new(Mutex::new(Vec::new())),
             nonce_alarm: Arc::new(NonceAlarm::default()),
             refused_from: Arc::new(Mutex::new(AHashMap::new())),
+            exposure_refused: Arc::new(Mutex::new(None)),
             account_streams_ready: Arc::new(AccountStreamsReady::new()),
         }
     }
@@ -1664,21 +1668,24 @@ impl WsDispatchState {
     }
 
     /// The gate the network writer runs at the hand-off of a sendTx frame to the transport: the
-    /// one nonce-alarm check on the write path. `nonce` is the frame's first nonce on
+    /// one exposure-latch check on the write path. `nonce` is the frame's first nonce on
     /// `api_key_index`.
     ///
-    /// Once the alarm is up, a frame carrying a create, grouped create or modify
+    /// Once the exposure latch is set ([`Self::exposure_refusal`]: the nonce alarm, or the owner's
+    /// [`Self::refuse_new_exposure`]), a frame carrying a create, grouped create or modify
     /// (`changes_exposure`) is refused: nothing is written, and the sender gets a definite unsent
-    /// result. The check and the hand-off (`admit`) both run under the send queue lock the alarm is
-    /// latched under, and the writer waits out transport backpressure before the check, so each
-    /// frame is handed to the transport before the alarm or refused. A frame handed over before the
-    /// alarm is in flight and keeps its recovery.
+    /// result with the latch's reason. The check and the hand-off (`admit`) both run under the
+    /// send queue lock the latch is set under, and the writer waits out transport backpressure
+    /// before the check, so each frame is handed to the transport before the latch or refused. A
+    /// frame handed over before the latch is in flight and keeps its recovery.
     ///
-    /// A refusal also stops the key's stream at that nonce. Lighter applies a key's nonces
-    /// strictly in sequence, so every later frame on the key (a cancel too) depends on the
-    /// refused nonce: it is refused unsent as well, never signed again onto other nonces. Cancels
-    /// go as long as nothing before them was refused. After the alarm the session stops and the
-    /// fenced closer cancels everything, so a cancel stranded behind a refused create is safe.
+    /// A refusal on the nonce alarm also stops the key's stream at that nonce. The client no
+    /// longer knows which nonces the venue applies, and Lighter applies a key's nonces strictly in
+    /// sequence, so every later frame on the key (a cancel too) is refused unsent as well, never
+    /// signed again onto other nonces. After the alarm the session stops and the fenced closer
+    /// cancels everything. An owner refusal leaves the stream as it is: the refused frame's nonce
+    /// goes back if it is the tail, and otherwise the venue answers the frames behind it with
+    /// invalid nonce and the client resyncs, as for any unsent frame. Cancels keep going.
     pub(crate) fn wire_gate(
         &self,
         api_key_index: u8,
@@ -1687,7 +1694,7 @@ impl WsDispatchState {
     ) -> WriteGate {
         let dispatch = self.clone();
         Arc::new(move |admit: &mut dyn FnMut()| {
-            dispatch.pass_wire_gate(api_key_index, nonce, changes_exposure, admit);
+            dispatch.pass_wire_gate(api_key_index, nonce, changes_exposure, admit)
         })
     }
 
@@ -1697,7 +1704,7 @@ impl WsDispatchState {
         nonce: i64,
         changes_exposure: bool,
         admit: &mut dyn FnMut(),
-    ) {
+    ) -> Option<String> {
         let _queue = self.pending_sendtx.lock();
         let mut refused_from = self.refused_from.lock();
         if let Some(&first) = refused_from.get(&api_key_index) {
@@ -1705,17 +1712,46 @@ impl WsDispatchState {
                 "{LIGHTER_NONCE_ALARM}: refused a sendTx frame at the socket (api_key_index={api_key_index} \
                  nonce {nonce}) behind refused nonce {first}; nothing was written",
             );
-            return;
+            return Some(format!(
+                "{LIGHTER_NONCE_ALARM}: behind refused nonce {first} on api key {api_key_index}"
+            ));
         }
-        if changes_exposure && self.nonce_stream_ambiguous() {
+        if changes_exposure && let Some(reason) = self.exposure_refusal() {
             log::error!(
-                "{LIGHTER_NONCE_ALARM}: refused a sendTx frame at the socket (api_key_index={api_key_index} \
+                "{reason}: refused a sendTx frame at the socket (api_key_index={api_key_index} \
                  nonce {nonce}); nothing was written",
             );
-            refused_from.insert(api_key_index, nonce);
-            return;
+            if self.nonce_stream_ambiguous() {
+                refused_from.insert(api_key_index, nonce);
+            }
+            return Some(reason);
         }
         admit();
+        None
+    }
+
+    /// Latches the owner's refusal of new exposure (see
+    /// [`crate::execution::LighterExecutionClient::refuse_new_exposure`]), under the send queue
+    /// lock the wire gate checks under. The first reason stays.
+    pub(crate) fn refuse_new_exposure(&self, reason: &str) {
+        let _queue = self.pending_sendtx.lock();
+        let mut refused = self.exposure_refused.lock();
+        if refused.is_none() {
+            log::error!("{LIGHTER_EXPOSURE_REFUSED}: {reason}; no new exposure, cancels only");
+            *refused = Some(reason.to_string());
+        }
+    }
+
+    /// Why new exposure is refused, once the exposure latch is set: the nonce alarm first, then the
+    /// owner's reason. `None` while creates and modifies may go. Both sources only ever latch.
+    pub(crate) fn exposure_refusal(&self) -> Option<String> {
+        if self.nonce_stream_ambiguous() {
+            return Some(format!("{LIGHTER_NONCE_ALARM}: the nonce stream is ambiguous"));
+        }
+        self.exposure_refused
+            .lock()
+            .as_ref()
+            .map(|reason| format!("{LIGHTER_EXPOSURE_REFUSED}: {reason}"))
     }
 
     /// Pop a pending entry only when it is the sole possible match.
@@ -7280,8 +7316,9 @@ mod tests {
     fn the_wire_gate_refuses_exposure_after_the_alarm_and_everything_behind_a_refusal() {
         let admits = |gate: &WriteGate| {
             let mut admitted = 0;
-            gate(&mut || admitted += 1);
+            let refusal = gate(&mut || admitted += 1);
             assert!(admitted <= 1, "a gate admits its frame at most once");
+            assert_eq!(refusal.is_some(), admitted == 0, "a refusal, and only a refusal, says why");
             admitted == 1
         };
         let state = WsDispatchState::new();
@@ -7306,6 +7343,38 @@ mod tests {
             "a create on the other key is refused"
         );
         assert!(!admits(&state.wire_gate(4, 22, false)));
+    }
+
+    /// The owner's latch refuses creates and modifies at the write, with its reason, and leaves
+    /// cancels and the key's stream alone: no nonce is in doubt.
+    #[rstest]
+    fn the_owner_latch_refuses_exposure_at_the_write_and_lets_cancels_go() {
+        let state = WsDispatchState::new();
+        let create = state.wire_gate(3, 12, true);
+        assert_eq!(state.exposure_refusal(), None);
+
+        state.refuse_new_exposure("session loss");
+        state.refuse_new_exposure("a later reason");
+        let mut admitted = false;
+        let refusal = create(&mut || admitted = true);
+        assert!(!admitted, "signed before the latch, refused at the write");
+        assert_eq!(
+            refusal.as_deref(),
+            Some("LIGHTER_EXPOSURE_REFUSED: session loss"),
+            "the first reason stays"
+        );
+        let mut admitted = false;
+        assert_eq!(state.wire_gate(3, 13, false)(&mut || admitted = true), None);
+        assert!(admitted, "a cancel behind the refused create still goes");
+        assert!(!state.nonce_stream_ambiguous());
+
+        state.raise_nonce_alarm();
+        assert!(
+            state
+                .exposure_refusal()
+                .is_some_and(|reason| reason.starts_with("LIGHTER_NONCE_ALARM")),
+            "the nonce alarm is named first"
+        );
     }
 
     /// Finishing sets the allocator from the venue with nothing else in flight: a nonce refresh

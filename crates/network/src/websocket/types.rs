@@ -128,18 +128,19 @@ pub fn channel_epoch_message_handler() -> (
 /// the decision, never between the decision and the hand-off. It then calls the gate with `admit`;
 /// the gate calls `admit` at most once, while it still holds whatever makes its decision atomic, and
 /// `admit` hands the message to the transport and starts its write. A gate that does not call
-/// `admit` refuses the message: nothing is written and the sender gets [`GatedWrite::Refused`], a
-/// definite unsent result. A message `admit` handed over is in flight: a later failure is reported
-/// as a send error, like any started write. Keep the gate short and non-blocking.
-pub type WriteGate = Arc<dyn Fn(&mut dyn FnMut()) + Send + Sync>;
+/// `admit` refuses the message and returns why: nothing is written and the sender gets
+/// [`GatedWrite::Refused`] with that reason, a definite unsent result. A message `admit` handed
+/// over is in flight: a later failure is reported as a send error, like any started write. Keep
+/// the gate short and non-blocking.
+pub type WriteGate = Arc<dyn Fn(&mut dyn FnMut()) -> Option<String> + Send + Sync>;
 
 /// The outcome of a gated send that did not fail.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GatedWrite {
     /// The gate allowed the message and it was written.
     Written,
-    /// The gate refused the message; nothing was written.
-    Refused,
+    /// The gate refused the message, for the reason it gave; nothing was written.
+    Refused(String),
 }
 
 /// A command processed by the WebSocket writer task.

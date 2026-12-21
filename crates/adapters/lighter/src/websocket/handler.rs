@@ -84,7 +84,6 @@ use crate::{
         enums::LighterCandleResolution,
         rate_limit::LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY,
     },
-    execution::LIGHTER_NONCE_ALARM,
     http::models::{LighterOrder, LighterTrade},
 };
 
@@ -460,11 +459,10 @@ impl FeedHandler {
                     .await
                 {
                     Ok(GatedWrite::Written) => Ok(()),
-                    // The only gate on this path is the nonce alarm's (`WsDispatchState::wire_gate`).
-                    Ok(GatedWrite::Refused) => {
+                    // The exposure latch's refusal (`WsDispatchState::wire_gate`), with its reason.
+                    Ok(GatedWrite::Refused(reason)) => {
                         return Err(LighterWsError::WriteRefused(format!(
-                            "{LIGHTER_NONCE_ALARM}: the nonce stream is ambiguous; nothing was \
-                             written"
+                            "{reason}; nothing was written"
                         )));
                     }
                     Err(e) => Err(e),

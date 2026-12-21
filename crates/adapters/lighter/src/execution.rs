@@ -56,7 +56,10 @@ use nautilus_common::{
             SubmitOrderList,
         },
     },
-    msgbus::{self, InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
+    msgbus::{
+        self, Endpoint, InstrumentSubscription, MStr, ShareableMessageHandler, TypedHandler,
+        switchboard::get_instruments_pattern,
+    },
 };
 use nautilus_core::{
     DurationNanos, UUID4, UnixNanos,
@@ -655,6 +658,40 @@ impl LighterExecutionClient {
         if let Err(e) = self.pending_tasks.spawn(future) {
             log::warn!("Skipping Lighter {description} after shutdown began: {e}");
         }
+    }
+
+    /// Refuses new exposure on this client from now on, for `reason`. The exposure latch the nonce
+    /// alarm also sets: never cleared for the client's life.
+    ///
+    /// - A create or modify not yet signed is denied before it takes a nonce.
+    /// - One already signed and queued (waiting for its send turn or quota, or on its way to the
+    ///   writer) is refused at the socket, atomically with the transport hand-off: nothing is
+    ///   written and the order gets a definite not-sent result carrying `reason`.
+    /// - A frame whose transmission had already started is in flight: it keeps its recovery and
+    ///   goes to custody as before.
+    /// - Cancels still go.
+    ///
+    /// From another component on the node, send [`RefuseNewExposure`] to
+    /// [`lighter_refuse_exposure_endpoint`] instead (the client registers it on start).
+    pub fn refuse_new_exposure(&self, reason: &str) {
+        self.dispatch.refuse_new_exposure(reason);
+    }
+
+    fn register_exposure_endpoint(&self) {
+        let dispatch = self.dispatch.clone();
+        let endpoint = lighter_refuse_exposure_endpoint(self.core.client_id);
+        msgbus::register_any(
+            endpoint,
+            ShareableMessageHandler::from_any(move |message: &dyn std::any::Any| {
+                match message.downcast_ref::<RefuseNewExposure>() {
+                    Some(command) => dispatch.refuse_new_exposure(&command.reason),
+                    // Fail loud: a sender meant to stop exposure and nothing happened.
+                    None => log::error!(
+                        "{endpoint} takes RefuseNewExposure; ignored an unexpected message"
+                    ),
+                }
+            }),
+        );
     }
 
     fn subscribe_applied_fills(&mut self) {
@@ -2661,7 +2698,7 @@ impl LighterExecutionClient {
         credential: &Credential,
     ) -> anyhow::Result<PreparedModifyOrder> {
         let plan = self.prepare_modify_order_plan(cmd)?;
-        refuse_on_nonce_alarm(&self.dispatch, "modify")?;
+        refuse_on_exposure_latch(&self.dispatch, "modify")?;
         let context = self.fanout_dispatch_context(credential)?;
         let signer = credential.tx_signer()?;
         let reserved = self.build_tx_context(credential)?;
@@ -3857,7 +3894,7 @@ impl FanoutDispatchContext {
             BatchOrderPlan::Create(plan) => self.sign_create_order(plan).map(PreparedBatchTx::from),
             BatchOrderPlan::CreateGroup(plan) => self.sign_create_group(plan),
             BatchOrderPlan::Modify(plan) => {
-                refuse_on_nonce_alarm(&self.dispatch, "modify")?;
+                refuse_on_exposure_latch(&self.dispatch, "modify")?;
                 let signer = self.credential.tx_signer()?;
                 let reserved = self.build_tx_context()?;
                 self.sign_modify_order(plan, reserved, signer)
@@ -4024,7 +4061,7 @@ impl FanoutDispatchContext {
     }
 
     fn sign_create_order(&self, plan: &CreateOrderPlan) -> anyhow::Result<PreparedCreateOrder> {
-        refuse_on_nonce_alarm(&self.dispatch, "create")?;
+        refuse_on_exposure_latch(&self.dispatch, "create")?;
         self.validate_day_expiry(plan)?;
         let signer = self.credential.tx_signer()?;
         let cloid = plan.order.client_order_id();
@@ -4089,7 +4126,7 @@ impl FanoutDispatchContext {
     }
 
     fn sign_create_group(&self, plan: &CreateGroupPlan) -> anyhow::Result<PreparedBatchTx> {
-        refuse_on_nonce_alarm(&self.dispatch, "create")?;
+        refuse_on_exposure_latch(&self.dispatch, "create")?;
         for leg in &plan.orders {
             self.validate_day_expiry(leg)?;
         }
@@ -7504,6 +7541,7 @@ impl ExecutionClient for LighterExecutionClient {
         let sender = get_exec_event_sender();
         self.emitter.set_sender(sender);
         self.subscribe_applied_fills();
+        self.register_exposure_endpoint();
 
         if self.core.is_started() {
             return Ok(());
@@ -7549,6 +7587,7 @@ impl ExecutionClient for LighterExecutionClient {
 
     fn dispose(&mut self) -> anyhow::Result<()> {
         log::debug!("Disposing Lighter execution client {}", self.core.client_id);
+        msgbus::deregister_any(lighter_refuse_exposure_endpoint(self.core.client_id));
         self.stop()
     }
 
@@ -10004,16 +10043,37 @@ fn refuse_in_lost_window(dispatch: &WsDispatchState) -> anyhow::Result<()> {
 
 pub(crate) const LIGHTER_NONCE_ALARM: &str = "LIGHTER_NONCE_ALARM";
 
-/// Once the nonce alarm is latched the client no longer knows which nonces the venue will apply,
-/// so nothing that opens or changes exposure signs again: a create or modify is refused here,
-/// before it reserves a nonce, and the command is denied. Cancels still sign (the session's exit
-/// needs them), and an unanswered IOC create keeps its receipt probe, which only reads.
-fn refuse_on_nonce_alarm(dispatch: &WsDispatchState, kind: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !dispatch.nonce_stream_ambiguous(),
-        "{LIGHTER_NONCE_ALARM}: the nonce stream is ambiguous; no {kind} signs, cancels only",
-    );
+/// The reason prefix when the client's owner latched [`LighterExecutionClient::refuse_new_exposure`].
+pub const LIGHTER_EXPOSURE_REFUSED: &str = "LIGHTER_EXPOSURE_REFUSED";
+
+/// Once new exposure is refused (the exposure latch: the nonce alarm, or the owner's
+/// [`LighterExecutionClient::refuse_new_exposure`]), nothing that opens or changes exposure signs
+/// again: a create or modify is refused here, before it reserves a nonce, and the command is
+/// denied with the latch's reason. Cancels still sign (the session's exit needs them), and an
+/// unanswered IOC create keeps its receipt probe, which only reads. A create or modify signed
+/// before the latch is refused at the socket instead (`WsDispatchState::wire_gate`).
+fn refuse_on_exposure_latch(dispatch: &WsDispatchState, kind: &str) -> anyhow::Result<()> {
+    if let Some(reason) = dispatch.exposure_refusal() {
+        anyhow::bail!("{reason}; no {kind} signs, cancels only");
+    }
     Ok(())
+}
+
+/// Asks a [`LighterExecutionClient`] to refuse new exposure: send it to
+/// [`lighter_refuse_exposure_endpoint`] for the client's ID on the node's message bus
+/// (`msgbus::send_any`), from any actor or strategy on the node. The same as calling
+/// [`LighterExecutionClient::refuse_new_exposure`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefuseNewExposure {
+    /// Why, carried into every refusal (for example `session loss limit`).
+    pub reason: String,
+}
+
+/// The message-bus endpoint a [`LighterExecutionClient`] registers on start for
+/// [`RefuseNewExposure`]: `<client_id>.refuse_new_exposure`.
+#[must_use]
+pub fn lighter_refuse_exposure_endpoint(client_id: ClientId) -> MStr<Endpoint> {
+    format!("{client_id}.refuse_new_exposure").into()
 }
 
 /// A signed create with no venue answer, claimed for resolution: the order, its signed nonce,
