@@ -2181,6 +2181,130 @@ mod tests {
         assert!(!client.subscription_args.contains_key("market_stats:0"));
     }
 
+    // A full subscribe gate behind an exhausted message bucket must not stall inbound frames:
+    // the handler keeps stamping and routing market data while queued subscribes wait for
+    // rate-limit capacity, and the subscribes still leave at the bucket's pace, in queue order.
+    #[tokio::test]
+    async fn saturated_subscribe_queue_does_not_delay_inbound_frames() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            loop {
+                tokio::select! {
+                    message = socket.next() => match message {
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                            let payload: serde_json::Value =
+                                serde_json::from_str(text.as_str()).unwrap();
+                            let _ = received_tx.send(payload);
+                        }
+                        Some(Ok(_)) => {}
+                        _ => break,
+                    },
+                    Some(()) = push_rx.recv() => {
+                        socket
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                include_str!("../../test_data/ws_trade_update.json").into(),
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        });
+
+        let url = format!("ws://{addr}");
+        let mut ws_client = LighterWebSocketClient::new(
+            Some(url.clone()),
+            LighterEnvironment::Testnet,
+            registry_with(0, "ETH", LighterProductType::Perp),
+            TransportBackend::default(),
+            30,
+            Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
+            None,
+        );
+        ws_client.connect().await.expect("connect failed");
+        let instrument_id = InstrumentId::from("ETH-USD-PERP.LIGHTER");
+        ws_client.cache_instrument(0, stub_instrument(instrument_id));
+
+        // Exhaust the production 200/min, burst 50 bucket this client shares for its URL
+        let limiter = ws_message_rate_limiter(&url);
+        let key = crate::common::rate_limit::LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY[0];
+        while limiter.check_key(&key).is_ok() {}
+        let drained_at = std::time::Instant::now();
+
+        let queued = crate::common::consts::SUBSCRIBE_INFLIGHT_MAX as i64;
+        {
+            let cmd_tx = ws_client.cmd_tx.read().await;
+            for market_index in 0..queued {
+                cmd_tx
+                    .send(HandlerCommand::Subscribe {
+                        channel: LighterWsChannel::Trade(market_index),
+                        auth: None,
+                        response_tx: None,
+                    })
+                    .unwrap();
+            }
+        }
+
+        let pushed_at = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+        push_tx.send(()).unwrap();
+
+        // Unthrottled sends would take ~10 s for the queue at 300 ms a token
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match ws_client.next_event().await {
+                    Some(NautilusWsMessage::Trades(ticks)) => break ticks,
+                    Some(_) => {}
+                    None => panic!("handler stopped"),
+                }
+            }
+        })
+        .await;
+        let routed_after = drained_at.elapsed();
+
+        let ticks = event.expect("inbound trade must be routed while subscribes wait for quota");
+        assert_eq!(ticks.len(), 1);
+        assert!(
+            ticks[0].ts_init.as_u64() - pushed_at.as_u64() < 1_000_000_000,
+            "ts_init stamped {} ns after the frame was pushed",
+            ticks[0].ts_init.as_u64() - pushed_at.as_u64()
+        );
+
+        // The bucket still paces the queue: one token per 300 ms after the drain
+        let mut sent = Vec::new();
+        while let Ok(payload) = received_rx.try_recv() {
+            sent.push(payload);
+        }
+        let allowed = 2 + (routed_after.as_millis() / 300) as usize;
+        assert!(
+            sent.len() <= allowed,
+            "{} subscribes left within {routed_after:?} of an exhausted bucket",
+            sent.len()
+        );
+
+        while sent.len() < 3 {
+            let payload = tokio::time::timeout(Duration::from_secs(3), received_rx.recv())
+                .await
+                .expect("queued subscribes must keep leaving at the bucket pace")
+                .unwrap();
+            sent.push(payload);
+        }
+        for (market_index, payload) in sent.iter().take(3).enumerate() {
+            assert_eq!(
+                payload,
+                &serde_json::json!({"type": "subscribe", "channel": format!("trade/{market_index}")})
+            );
+        }
+
+        ws_client.disconnect().await.expect("disconnect failed");
+        server.abort();
+    }
+
     fn stub_instrument(id: InstrumentId) -> InstrumentAny {
         InstrumentAny::CryptoPerpetual(
             CryptoPerpetual::builder()
