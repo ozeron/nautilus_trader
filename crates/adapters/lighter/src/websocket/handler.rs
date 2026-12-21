@@ -553,9 +553,7 @@ impl FeedHandler {
             Ok(payload) => SecretString::from(payload),
             Err(e) => {
                 log::error!("Error serializing subscription for {topic}: {e}");
-                return Err(format!(
-                    "failed to serialize subscription for {topic}: {e}"
-                ));
+                return Err(format!("failed to serialize subscription for {topic}: {e}"));
             }
         };
 
