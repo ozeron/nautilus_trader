@@ -5626,6 +5626,372 @@ mod tests {
                 .all(|attempt| attempt.retries == 1),
         );
         assert_eq!(handler.subscription_retries.len(), 3);
+        // Without a client the failure is synchronous: no write was ever queued
+        assert!(handler.subscribe_sends.is_empty());
+    }
+
+    // A live socket for subscribe-lifecycle tests. The client's inbound frames land in
+    // `inbound_rx`, not the handler: the test forwards them through `raw_tx`, so it controls
+    // when the handler sees the `RECONNECTED` sentinel. The server records every text frame
+    // with the index of the connection it arrived on.
+    struct LiveSocket {
+        handler: FeedHandler,
+        cmd_tx: tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+        raw_tx: tokio::sync::mpsc::UnboundedSender<(u64, Message)>,
+        inbound_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
+        written_rx: tokio::sync::mpsc::UnboundedReceiver<(usize, serde_json::Value)>,
+        limiter: crate::common::rate_limit::LighterWsMessageRateLimiter,
+        server: tokio::task::JoinHandle<()>,
+        _out_rx: tokio::sync::mpsc::UnboundedReceiver<NautilusWsMessage>,
+    }
+
+    impl LiveSocket {
+        async fn connect() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (written_tx, written_rx) = tokio::sync::mpsc::unbounded_channel();
+            let server = tokio::spawn(async move {
+                let mut connections = 0_usize;
+                while let Ok((socket, _)) = listener.accept().await {
+                    let index = connections;
+                    connections += 1;
+                    let written_tx = written_tx.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut socket) = tokio_tungstenite::accept_async(socket).await else {
+                            return;
+                        };
+                        while let Some(Ok(message)) = socket.next().await {
+                            if let Message::Text(text) = message {
+                                let payload = serde_json::from_str(text.as_str()).unwrap();
+                                let _ = written_tx.send((index, payload));
+                            }
+                        }
+                    });
+                }
+            });
+
+            let url = format!("ws://{addr}");
+            let limiter = crate::common::rate_limit::ws_message_rate_limiter(&url);
+            let (epoch_handler, inbound_rx) =
+                nautilus_network::websocket::channel_epoch_message_handler();
+            let config = nautilus_network::websocket::WebSocketConfig {
+                url,
+                headers: Vec::new(),
+                heartbeat_interval_secs: None,
+                heartbeat_payload: None,
+                connect_timeout_ms: Some(5_000),
+                reconnect_delay_initial_ms: Some(10),
+                reconnect_delay_max_ms: Some(10),
+                reconnect_backoff_factor: Some(1.0),
+                reconnect_jitter_ms: Some(0),
+                reconnect_max_attempts: None,
+                heartbeat_timeout_secs: None,
+                idle_timeout_ms: None,
+                writer_capacity: None,
+                backend: nautilus_network::websocket::TransportBackend::default(),
+                proxy_url: None,
+                max_message_size_bytes: None,
+                max_frame_size_bytes: None,
+            };
+            let client = WebSocketClient::epoch_builder()
+                .config(config)
+                .epoch_handler(epoch_handler)
+                .rate_limiter(Arc::clone(&limiter))
+                .connect()
+                .await
+                .expect("connect failed");
+
+            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+            let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Message)>();
+            let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<NautilusWsMessage>();
+            let mut handler = FeedHandler::new(
+                Arc::new(AtomicBool::new(false)),
+                cmd_rx,
+                raw_rx,
+                out_tx,
+                SubscriptionState::new(':'),
+            );
+            handler.inner = Some(Arc::new(client));
+
+            Self {
+                handler,
+                cmd_tx,
+                raw_tx,
+                inbound_rx,
+                written_rx,
+                limiter,
+                server,
+                _out_rx: out_rx,
+            }
+        }
+
+        fn client(&self) -> &WebSocketClient {
+            self.handler.inner.as_deref().expect("live socket has a client")
+        }
+
+        // Takes every message bucket token, so the next subscribe write waits ~300 ms
+        fn exhaust_message_bucket(&self) {
+            let key = LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY[0];
+            while self.limiter.check_key(&key).is_ok() {}
+        }
+
+        fn subscribe(
+            &self,
+            market_index: i64,
+        ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            self.cmd_tx
+                .send(HandlerCommand::Subscribe {
+                    channel: LighterWsChannel::Trade(market_index),
+                    auth: None,
+                    response_tx: Some(response_tx),
+                })
+                .unwrap();
+            response_rx
+        }
+
+        // Runs the handler's real select loop once, without waiting: commands are taken,
+        // the pump dispatches, and the head subscribe write is polled until it blocks.
+        fn poll_handler_once(&mut self) {
+            assert!(self.handler.next().now_or_never().is_none());
+        }
+
+        // Asks the client to replace its socket and returns the new connection's epoch with
+        // its `RECONNECTED` sentinel, which the handler has not seen yet.
+        async fn reconnect_and_hold_sentinel(&mut self) -> (u64, (u64, Message)) {
+            let old_epoch = self.client().connection_epoch();
+            assert!(self.client().request_reconnect());
+
+            let sentinel = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let inbound = self.inbound_rx.recv().await.expect("client stopped");
+                    if matches!(&inbound.1, Message::Text(text) if text.as_str() == RECONNECTED) {
+                        break inbound;
+                    }
+                }
+            })
+            .await
+            .expect("client did not reconnect");
+
+            let new_epoch = self.client().connection_epoch();
+            assert_eq!(sentinel.0, new_epoch);
+            assert!(new_epoch > old_epoch);
+            (old_epoch, sentinel)
+        }
+
+        // Runs the handler until the server records the next text frame
+        async fn drive_until_written(&mut self) -> (usize, serde_json::Value) {
+            let handler = &mut self.handler;
+            let written_rx = &mut self.written_rx;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(written) = written_rx.recv() => break written,
+                        message = handler.next() => assert!(message.is_some(), "handler stopped"),
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for the next socket write")
+        }
+
+        async fn close(self) {
+            if let Some(client) = &self.handler.inner {
+                client.disconnect().await;
+            }
+            self.server.abort();
+        }
+    }
+
+    fn subscribe_frame(market_index: i64) -> serde_json::Value {
+        json!({"type": "subscribe", "channel": format!("trade/{market_index}")})
+    }
+
+    // An unsubscribe that arrives while the subscribe write still waits for bucket capacity
+    // retires that write: the venue sees only the unsubscribe, the next queued subscribe
+    // goes out right behind it, and the subscribe's waiter is told it was cancelled.
+    #[tokio::test]
+    async fn unsubscribe_retires_queued_subscribe_write_before_it_is_sent() {
+        let mut socket = LiveSocket::connect().await;
+        socket.exhaust_message_bucket();
+
+        let mut cancelled_rx = socket.subscribe(0);
+        socket.poll_handler_once();
+
+        let topic = Ustr::from("trade:0");
+        assert_eq!(socket.handler.subscribe_sends.len(), 1);
+        assert_eq!(socket.handler.subscribe_sends[0].topic, topic);
+        assert!(socket.handler.inflight_subs.contains_key(&topic));
+        assert!(cancelled_rx.try_recv().is_err());
+
+        socket
+            .cmd_tx
+            .send(HandlerCommand::Unsubscribe {
+                channel: LighterWsChannel::Trade(0),
+            })
+            .unwrap();
+        let _next_rx = socket.subscribe(1);
+
+        // Writes leave head first, so a surviving trade/0 write would precede trade/1
+        let first = socket.drive_until_written().await;
+        let second = socket.drive_until_written().await;
+        assert_eq!(
+            first,
+            (0, json!({"type": "unsubscribe", "channel": "trade/0"}))
+        );
+        assert_eq!(second, (0, subscribe_frame(1)));
+        assert!(socket.written_rx.try_recv().is_err());
+
+        let cancelled = cancelled_rx.try_recv().expect("waiter was not answered");
+        assert_eq!(
+            cancelled,
+            Err("subscription cancelled before venue acknowledgement: trade:0".to_string())
+        );
+        assert!(!socket.handler.subscription_attempts.contains_key(&topic));
+        assert!(!socket.handler.inflight_subs.contains_key(&topic));
+        assert!(
+            socket
+                .handler
+                .subscribe_sends
+                .iter()
+                .all(|send| send.topic != topic)
+        );
+
+        socket.close().await;
+    }
+
+    // Subscribe writes still waiting for bucket capacity when the socket is replaced are
+    // dropped with their generations: nothing reaches the old socket, and each topic is
+    // written once on the new socket under a fresh generation, without a failure retry.
+    #[tokio::test]
+    async fn reconnect_drops_pending_writes_and_only_new_generation_writes() {
+        let mut socket = LiveSocket::connect().await;
+        socket.exhaust_message_bucket();
+
+        let mut waiter_rx = socket.subscribe(0);
+        let _other_rx = socket.subscribe(1);
+        socket.poll_handler_once();
+
+        let old_generations: Vec<(Ustr, u64)> = socket
+            .handler
+            .subscribe_sends
+            .iter()
+            .map(|send| (send.topic, send.generation))
+            .collect();
+        assert_eq!(
+            old_generations.iter().map(|(topic, _)| *topic).collect::<Vec<_>>(),
+            vec![Ustr::from("trade:0"), Ustr::from("trade:1")],
+        );
+
+        let (_, sentinel) = socket.reconnect_and_hold_sentinel().await;
+        let new_epoch = sentinel.0;
+        // Keep the old head blocked on the bucket until the sentinel has been handled
+        socket.exhaust_message_bucket();
+        socket.raw_tx.send(sentinel).unwrap();
+
+        let reconnected = tokio::time::timeout(Duration::from_secs(5), socket.handler.next())
+            .await
+            .expect("timed out waiting for the reconnect");
+        assert!(matches!(
+            reconnected,
+            Some(NautilusWsMessage::Reconnected { connection_epoch }) if connection_epoch == new_epoch
+        ));
+        assert!(socket.handler.subscribe_sends.is_empty());
+        assert!(socket.handler.inflight_subs.is_empty());
+        let requeued: Vec<(Ustr, u64)> = socket.handler.pending_subs.iter().copied().collect();
+        assert_eq!(requeued.len(), 2);
+        for ((topic, generation), (old_topic, old_generation)) in
+            requeued.iter().zip(&old_generations)
+        {
+            assert_eq!(topic, old_topic);
+            assert_ne!(generation, old_generation);
+        }
+
+        let first = socket.drive_until_written().await;
+        let second = socket.drive_until_written().await;
+        assert_eq!(first, (1, subscribe_frame(0)));
+        assert_eq!(second, (1, subscribe_frame(1)));
+        assert!(socket.written_rx.try_recv().is_err());
+
+        for (topic, generation) in &requeued {
+            assert_eq!(socket.handler.inflight_subs.get(topic), Some(generation));
+            assert_eq!(socket.handler.subscription_attempts[topic].retries, 0);
+        }
+        assert!(socket.handler.subscription_retries.is_empty());
+        assert!(waiter_rx.try_recv().is_err());
+
+        socket.close().await;
+    }
+
+    // A dispatched write that fails after dispatch (here the socket was replaced before the
+    // write, so the writer refuses it with `ConnectionChanged`) frees its slot at once for the
+    // next queued subscribe and retries under a new generation after backoff. Unlike the
+    // synchronous no-client failure, the write was queued in `subscribe_sends` first.
+    #[tokio::test]
+    async fn async_send_failure_releases_slot_and_retries_under_new_generation() {
+        let mut socket = LiveSocket::connect().await;
+
+        // Fill every slot but one with subscriptions awaiting acknowledgement
+        let held: Vec<Ustr> = (0..SUBSCRIBE_INFLIGHT_MAX as i64 - 1)
+            .map(|i| mark_subscription_inflight(&mut socket.handler, LighterWsChannel::Trade(100 + i), None).0)
+            .collect();
+        socket.exhaust_message_bucket();
+
+        let mut failed_rx = socket.subscribe(0);
+        let _next_rx = socket.subscribe(1);
+        socket.poll_handler_once();
+
+        let failed = Ustr::from("trade:0");
+        let next = Ustr::from("trade:1");
+        let failed_generation = socket.handler.inflight_subs[&failed];
+        assert_eq!(socket.handler.inflight_subs.len(), SUBSCRIBE_INFLIGHT_MAX);
+        assert_eq!(socket.handler.subscribe_sends.len(), 1);
+        assert_eq!(socket.handler.subscribe_sends[0].topic, failed);
+        assert_eq!(socket.handler.pending_subs.len(), 1);
+        assert_eq!(socket.handler.pending_subs[0].0, next);
+
+        // The write was bound to the old epoch; hold the sentinel so only the write fails
+        let (_, sentinel) = socket.reconnect_and_hold_sentinel().await;
+
+        let written = socket.drive_until_written().await;
+        assert_eq!(written, (1, subscribe_frame(1)));
+        assert!(socket.handler.inflight_subs.contains_key(&next));
+        assert!(!socket.handler.inflight_subs.contains_key(&failed));
+        let attempt = &socket.handler.subscription_attempts[&failed];
+        assert_eq!(attempt.retries, 1);
+        assert_ne!(attempt.generation, failed_generation);
+        let retry_generation = attempt.generation;
+        let retry_queued = socket.handler.subscription_retries.len()
+            + socket
+                .handler
+                .pending_subs
+                .iter()
+                .filter(|pending| **pending == (failed, retry_generation))
+                .count();
+        assert_eq!(retry_queued, 1);
+        assert!(failed_rx.try_recv().is_err());
+
+        // An acknowledgement for a held subscription frees a slot for the retry
+        socket
+            .raw_tx
+            .send((
+                sentinel.0,
+                Message::Text(format!(r#"{{"type":"subscribed","channel":"{}"}}"#, held[0]).into()),
+            ))
+            .unwrap();
+
+        let retried = socket.drive_until_written().await;
+        assert_eq!(retried, (1, subscribe_frame(0)));
+        assert_eq!(
+            socket.handler.inflight_subs.get(&failed),
+            Some(&retry_generation)
+        );
+        assert_eq!(socket.handler.subscription_attempts[&failed].retries, 1);
+        assert!(socket.written_rx.try_recv().is_err());
+        assert!(failed_rx.try_recv().is_err());
+
+        socket.close().await;
     }
 
     #[rstest]
