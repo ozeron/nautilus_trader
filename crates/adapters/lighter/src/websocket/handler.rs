@@ -24,6 +24,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -247,6 +248,9 @@ impl Debug for HandlerCommand {
 /// Subscribe dispatch is gated by a closed-loop inflight count: the venue caps
 /// unacknowledged client messages per connection, and acknowledgement latency
 /// is multi-second, so queued subscribes are held back until acks free a slot.
+/// A non-book subscribe write is a polled future (`subscribe_send`), one at a
+/// time in queue order, so waiting for message-bucket capacity never stops the
+/// handler from receiving and stamping inbound frames.
 pub(super) struct FeedHandler {
     clock: &'static AtomicTime,
     signal: Arc<AtomicBool>,
@@ -262,6 +266,7 @@ pub(super) struct FeedHandler {
     inflight_subs: AHashMap<Ustr, u64>,
     subscription_attempts: AHashMap<Ustr, SubscriptionAttempt>,
     subscription_retries: FuturesUnordered<SubscriptionRetry>,
+    subscribe_send: Option<SubscribeSend>,
     ignored_completions: AHashMap<Ustr, CompletionKind>,
     next_subscription_generation: u64,
     instruments: Arc<DashMap<i64, InstrumentAny>>,
@@ -273,6 +278,31 @@ pub(super) struct FeedHandler {
 }
 
 type SubscriptionRetry = Pin<Box<dyn Future<Output = (Ustr, u64)> + Send + Sync + 'static>>;
+
+type SubscribeSendFuture =
+    Pin<Box<dyn Future<Output = Result<(), String>> + Send + Sync + 'static>>;
+
+/// The non-book subscribe write in progress and the inflight slot it holds.
+///
+/// The write is bound to the connection epoch current at dispatch, so it is
+/// never replayed onto a replacement socket. The handler drops it as soon as
+/// `(topic, generation)` no longer owns its slot (reconnect, unsubscribe, retry,
+/// failure); a write still waiting for bucket capacity then never happens.
+struct SubscribeSend {
+    topic: Ustr,
+    generation: u64,
+    send: SubscribeSendFuture,
+}
+
+fn poll_subscribe_send(
+    slot: &mut Option<SubscribeSend>,
+) -> impl Future<Output = Result<(), String>> + '_ {
+    // Only polled behind the `is_some` select precondition
+    std::future::poll_fn(move |cx| match slot {
+        Some(active) => active.send.as_mut().poll(cx),
+        None => Poll::Pending,
+    })
+}
 
 struct SubscriptionAttempt {
     channel: LighterWsChannel,
@@ -371,6 +401,7 @@ impl FeedHandler {
             inflight_subs: AHashMap::new(),
             subscription_attempts: AHashMap::new(),
             subscription_retries: FuturesUnordered::new(),
+            subscribe_send: None,
             ignored_completions: AHashMap::new(),
             next_subscription_generation: 1,
             instruments: Arc::default(),
@@ -486,12 +517,21 @@ impl FeedHandler {
         }
     }
 
-    async fn dispatch_subscribe(
+    // Builds the subscribe write without awaiting it: the caller polls the
+    // future alongside inbound frames. Serialization and a missing client fail
+    // synchronously, as before.
+    fn subscribe_send_future(
         &self,
         channel: LighterWsChannel,
         auth: Option<SecretString>,
-    ) -> Result<(), String> {
+    ) -> Result<SubscribeSendFuture, String> {
         let topic = channel.topic_key();
+
+        let Some(client) = self.inner.clone() else {
+            let e = LighterWsError::Client("no active WebSocket client".to_string());
+            log::error!("Error subscribing to {topic}: {e}");
+            return Err(e.to_string());
+        };
 
         let authed = auth.is_some();
         let mut request = match auth {
@@ -505,31 +545,53 @@ impl FeedHandler {
         let payload = serde_json::to_string(&request);
         request.zeroize();
 
-        match payload {
-            Ok(payload) => {
-                // Avoid logging the serialized payload for authenticated channels;
-                // it embeds a live Lighter L2 bearer token.
-                log::debug!("Sending Lighter subscribe: topic={topic} authed={authed}");
-
-                let result = if authed {
-                    self.send_secret_with_retry(SecretString::from(payload))
-                        .await
-                } else {
-                    self.send_with_retry(payload).await
-                };
-
-                if let Err(e) = result {
-                    log::error!("Error subscribing to {topic}: {e}");
-                    Err(e.to_string())
-                } else {
-                    Ok(())
-                }
-            }
+        let payload = match payload {
+            Ok(payload) => SecretString::from(payload),
             Err(e) => {
                 log::error!("Error serializing subscription for {topic}: {e}");
-                Err(format!("failed to serialize subscription for {topic}: {e}"))
+                return Err(format!(
+                    "failed to serialize subscription for {topic}: {e}"
+                ));
             }
-        }
+        };
+
+        // Avoid logging the serialized payload for authenticated channels;
+        // it embeds a live Lighter L2 bearer token.
+        log::debug!("Sending Lighter subscribe: topic={topic} authed={authed}");
+
+        let connection_epoch = client.connection_epoch();
+        let retry_manager = self.retry_manager.clone();
+
+        Ok(Box::pin(async move {
+            let result = retry_manager
+                .invocation(
+                    "websocket_send",
+                    || {
+                        let client = Arc::clone(&client);
+                        let payload = payload.clone();
+
+                        async move {
+                            client
+                                .send_text_on_connection(
+                                    payload.expose_secret().to_owned(),
+                                    Some(LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY.as_slice()),
+                                    connection_epoch,
+                                )
+                                .await
+                                .map_err(LighterWsError::Transport)
+                        }
+                    },
+                    should_retry_lighter_ws_error,
+                    |e| create_lighter_ws_timeout_error(e.to_string()),
+                )
+                .execute()
+                .await;
+
+            result.map_err(|e| {
+                log::error!("Error subscribing to {topic}: {e}");
+                e.to_string()
+            })
+        }))
     }
 
     async fn dispatch_send_tx(
@@ -598,7 +660,7 @@ impl FeedHandler {
 
         loop {
             // Pump each iteration: the select below drains acks that free slots
-            self.pump_pending_subscribes().await;
+            self.pump_pending_subscribes();
 
             tokio::select! {
                 biased;
@@ -724,6 +786,11 @@ impl FeedHandler {
                 {
                     self.queue_subscription_retry(topic, generation);
                 }
+                result = poll_subscribe_send(&mut self.subscribe_send),
+                    if self.subscribe_send.is_some() =>
+                {
+                    self.complete_subscribe_send(result);
+                }
                 Some((connection_epoch, raw_msg)) = self.raw_rx.recv() => {
                     match raw_msg {
                         Message::Text(text) => {
@@ -836,9 +903,13 @@ impl FeedHandler {
     }
 
     // Non-blocking count check, not a permit await: this task also drains the
-    // acks that free slots, so awaiting a permit here would deadlock.
-    async fn pump_pending_subscribes(&mut self) {
-        while self.inflight_subs.len() < SUBSCRIBE_INFLIGHT_MAX {
+    // acks that free slots, so awaiting a permit here would deadlock. Writes are
+    // started, never awaited here: the select polls `subscribe_send` beside the
+    // inbound frames. One write at a time keeps queue order on the wire.
+    fn pump_pending_subscribes(&mut self) {
+        self.retire_stale_subscribe_send();
+
+        while self.subscribe_send.is_none() && self.inflight_subs.len() < SUBSCRIBE_INFLIGHT_MAX {
             let Some((topic, generation)) = self.pending_subs.pop_front() else {
                 break;
             };
@@ -856,9 +927,41 @@ impl FeedHandler {
             self.inflight_subs.insert(topic, generation);
             if let LighterWsChannel::OrderBook(market_index) = channel {
                 self.send_book_subscribe(market_index, generation);
-            } else if let Err(message) = self.dispatch_subscribe(channel, auth).await {
-                self.schedule_subscription_retry(topic, generation, &message);
+                continue;
             }
+
+            match self.subscribe_send_future(channel, auth) {
+                Ok(send) => {
+                    self.subscribe_send = Some(SubscribeSend {
+                        topic,
+                        generation,
+                        send,
+                    });
+                }
+                Err(message) => self.schedule_subscription_retry(topic, generation, &message),
+            }
+        }
+    }
+
+    // Every path that moves a topic off its inflight slot (reconnect, unsubscribe,
+    // retry, failure, completion) runs before the next pump, so a write whose
+    // generation lost its slot is dropped before it is polled again.
+    fn retire_stale_subscribe_send(&mut self) {
+        if self.subscribe_send.as_ref().is_some_and(|active| {
+            self.inflight_subs.get(&active.topic) != Some(&active.generation)
+        }) {
+            self.subscribe_send = None;
+        }
+    }
+
+    fn complete_subscribe_send(&mut self, result: Result<(), String>) {
+        let active = self
+            .subscribe_send
+            .take()
+            .expect("completed subscribe send was not active");
+
+        if let Err(message) = result {
+            self.schedule_subscription_retry(active.topic, active.generation, &message);
         }
     }
 
@@ -1129,6 +1232,8 @@ impl FeedHandler {
 
         self.pending_subs.clear();
         self.inflight_subs.clear();
+        // The old connection's write must not reach the new socket
+        self.subscribe_send = None;
         // Completion frames from the old connection must not be applied to -
         // or swallowed from - the new connection.
         self.ignored_completions.clear();
@@ -3010,7 +3115,7 @@ mod tests {
             },
         );
 
-        handler.pump_pending_subscribes().await;
+        handler.pump_pending_subscribes();
 
         // The send fails without a socket, so confirm the write as the connection would
         let Some(BookWorkResult::Sent {
@@ -3048,7 +3153,7 @@ mod tests {
 
         handler.queue_subscribe(LighterWsChannel::OrderBook(1), None, None);
         let other = Ustr::from("order_book:1");
-        handler.pump_pending_subscribes().await;
+        handler.pump_pending_subscribes();
         let blocked = !handler.inflight_subs.contains_key(&other);
         let recovery = handler.book.recovery.entry(0).or_default().claim().unwrap();
         assert!(recovery.begin_replacement());
@@ -3075,7 +3180,7 @@ mod tests {
             );
         }
 
-        handler.pump_pending_subscribes().await;
+        handler.pump_pending_subscribes();
 
         assert!(blocked);
         assert!(!handler.inflight_subs.contains_key(&topic));
@@ -5134,7 +5239,7 @@ mod tests {
             },
         );
 
-        handler.pump_pending_subscribes().await;
+        handler.pump_pending_subscribes();
 
         assert_eq!(handler.inflight_subs.len(), SUBSCRIBE_INFLIGHT_MAX);
         assert!(
@@ -5509,7 +5614,7 @@ mod tests {
             handler.queue_subscribe(LighterWsChannel::Trade(market_index), None, None);
         }
 
-        handler.pump_pending_subscribes().await;
+        handler.pump_pending_subscribes();
 
         assert!(handler.pending_subs.is_empty());
         assert!(handler.inflight_subs.is_empty());
