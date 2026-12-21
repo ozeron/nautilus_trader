@@ -5724,7 +5724,10 @@ mod tests {
         }
 
         fn client(&self) -> &WebSocketClient {
-            self.handler.inner.as_deref().expect("live socket has a client")
+            self.handler
+                .inner
+                .as_deref()
+                .expect("live socket has a client")
         }
 
         // Takes every message bucket token, so the next subscribe write waits ~300 ms
@@ -5878,7 +5881,10 @@ mod tests {
             .map(|send| (send.topic, send.generation))
             .collect();
         assert_eq!(
-            old_generations.iter().map(|(topic, _)| *topic).collect::<Vec<_>>(),
+            old_generations
+                .iter()
+                .map(|(topic, _)| *topic)
+                .collect::<Vec<_>>(),
             vec![Ustr::from("trade:0"), Ustr::from("trade:1")],
         );
 
@@ -5932,7 +5938,14 @@ mod tests {
 
         // Fill every slot but one with subscriptions awaiting acknowledgement
         let held: Vec<Ustr> = (0..SUBSCRIBE_INFLIGHT_MAX as i64 - 1)
-            .map(|i| mark_subscription_inflight(&mut socket.handler, LighterWsChannel::Trade(100 + i), None).0)
+            .map(|i| {
+                mark_subscription_inflight(
+                    &mut socket.handler,
+                    LighterWsChannel::Trade(100 + i),
+                    None,
+                )
+                .0
+            })
             .collect();
         socket.exhaust_message_bucket();
 
