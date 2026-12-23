@@ -7345,6 +7345,7 @@ dependencies = [
  "nautilus-core",
  "nautilus-model",
  "nautilus-network",
+ "nt-dex-support",
  "rust_decimal",
  "serde",
  "serde_json",
