@@ -159,5 +159,10 @@ pub const SUBSCRIBE_RETRY_MAX: u8 = 5;
 /// Initial backoff after a venue-level WebSocket subscription rejection.
 pub const SUBSCRIBE_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(250);
 
+/// Longest wait before a subscribe that met a message limit is sent again.
+///
+/// The venue counts client messages per minute, so a wait of a minute starts a new count.
+pub const SUBSCRIBE_LIMITED_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
 /// Outbound command queue depth before backpressure kicks in.
 pub const QUEUE_MAX: usize = 1000;

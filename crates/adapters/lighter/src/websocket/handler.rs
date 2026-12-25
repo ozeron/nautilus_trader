@@ -80,7 +80,7 @@ use crate::{
             LIGHTER_ERROR_CODE_TX_RANGE, LIGHTER_ERROR_CODE_WS_RATE_LIMITED,
             LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED, LIGHTER_ERROR_CODE_WS_TOO_MANY_INFLIGHT,
             LIGHTER_INTEGRATOR_APPROVAL_DOCS_URL, SUBSCRIBE_INFLIGHT_MAX,
-            SUBSCRIBE_RETRY_BASE_BACKOFF, SUBSCRIBE_RETRY_MAX,
+            SUBSCRIBE_LIMITED_MAX_BACKOFF, SUBSCRIBE_RETRY_BASE_BACKOFF, SUBSCRIBE_RETRY_MAX,
         },
         enums::LighterCandleResolution,
         rate_limit::LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY,
@@ -308,12 +308,25 @@ fn poll_subscribe_send(
     })
 }
 
+/// Why a subscribe goes back to the queue, which decides what its attempt pays for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryReason {
+    /// The venue refused it or the write failed. Too many of these end the attempt.
+    Failed,
+    /// Its socket was replaced before the write.
+    ConnectionChanged,
+    /// The venue takes no more messages right now. The frame names no topic, so it says
+    /// nothing about this one.
+    Limited,
+}
+
 struct SubscriptionAttempt {
     channel: LighterWsChannel,
     auth: Option<SecretString>,
     pending_auth: Option<SecretString>,
     generation: u64,
     retries: u8,
+    limited: u8,
     response_txs: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
     pending_response_txs: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
@@ -969,8 +982,13 @@ impl FeedHandler {
         // sentinel arrives first it retires this retry's generation, and if the client closes
         // instead, the retry fails against it and is charged. Every refusal needs a socket
         // change, so the uncharged retries are bounded by the reconnects.
-        let charged = !matches!(e, LighterWsError::Transport(SendError::ConnectionChanged));
-        self.retry_subscription(active.topic, active.generation, &e.to_string(), charged);
+        let reason = match e {
+            LighterWsError::Transport(SendError::ConnectionChanged) => {
+                RetryReason::ConnectionChanged
+            }
+            _ => RetryReason::Failed,
+        };
+        self.retry_subscription(active.topic, active.generation, &e.to_string(), reason);
     }
 
     fn queue_subscribe(
@@ -1035,6 +1053,7 @@ impl FeedHandler {
                 pending_auth: None,
                 generation,
                 retries: 0,
+                limited: 0,
                 response_txs: response_tx.into_iter().collect(),
                 pending_response_txs: Vec::new(),
             },
@@ -1124,6 +1143,7 @@ impl FeedHandler {
             attempt.auth = Some(auth);
             attempt.generation = generation;
             attempt.retries = 0;
+            attempt.limited = 0;
             attempt.response_txs = std::mem::take(&mut attempt.pending_response_txs);
             self.subscription_attempts.insert(topic, attempt);
             self.pending_subs.push_back((topic, generation));
@@ -1134,7 +1154,7 @@ impl FeedHandler {
         true
     }
 
-    fn retry_inflight_subscriptions(&mut self, message: &str) {
+    fn retry_inflight_subscriptions(&mut self, message: &str, reason: RetryReason) {
         let mut inflight: Vec<(Ustr, u64)> = self
             .inflight_subs
             .iter()
@@ -1142,16 +1162,21 @@ impl FeedHandler {
             .collect();
         inflight.sort_unstable_by_key(|(topic, _)| *topic);
         for (topic, generation) in inflight {
-            self.schedule_subscription_retry(topic, generation, message);
+            self.retry_subscription(topic, generation, message, reason);
         }
     }
 
     fn schedule_subscription_retry(&mut self, topic: Ustr, generation: u64, message: &str) {
-        self.retry_subscription(topic, generation, message, true);
+        self.retry_subscription(topic, generation, message, RetryReason::Failed);
     }
 
-    // `charged = false` keeps the attempt count (and its backoff step) unchanged
-    fn retry_subscription(&mut self, topic: Ustr, generation: u64, message: &str, charged: bool) {
+    fn retry_subscription(
+        &mut self,
+        topic: Ustr,
+        generation: u64,
+        message: &str,
+        reason: RetryReason,
+    ) {
         if self.inflight_subs.get(&topic) != Some(&generation) {
             return;
         }
@@ -1177,16 +1202,24 @@ impl FeedHandler {
         }
 
         attempt.fold_pending_auth();
-        if charged {
-            if attempt.retries >= SUBSCRIBE_RETRY_MAX {
-                self.fail_subscription_attempt(topic, message);
-                return;
+
+        // A limit passes, and nobody subscribes a public channel again if it is dropped here: after
+        // a reconnect its feed would stay silent on a healthy connection. So it waits as long as it
+        // takes. An account channel ends as before, because the token refresh subscribes it again.
+        let step = if reason == RetryReason::Limited && attempt.auth.is_none() {
+            attempt.limited = attempt.limited.saturating_add(1);
+            attempt.limited
+        } else {
+            if reason != RetryReason::ConnectionChanged {
+                if attempt.retries >= SUBSCRIBE_RETRY_MAX {
+                    self.fail_subscription_attempt(topic, message);
+                    return;
+                }
+
+                attempt.retries += 1;
             }
-
-            attempt.retries += 1;
-        }
-
-        let retry = attempt.retries.max(1);
+            attempt.retries.max(1)
+        };
         let next_generation = self.take_subscription_generation();
         let attempt = self
             .subscription_attempts
@@ -1194,7 +1227,7 @@ impl FeedHandler {
             .expect("subscription attempt disappeared before retry");
         attempt.generation = next_generation;
 
-        let delay = SUBSCRIBE_RETRY_BASE_BACKOFF.saturating_mul(1_u32 << (retry - 1));
+        let delay = subscribe_backoff(step);
         self.subscription_retries.push(Box::pin(async move {
             tokio::time::sleep(delay).await;
             (topic, next_generation)
@@ -1265,6 +1298,7 @@ impl FeedHandler {
             attempt.fold_pending_auth();
             attempt.generation = generation;
             attempt.retries = 0;
+            attempt.limited = 0;
 
             if order_book_market_index_from_topic(topic.as_str()).is_none() {
                 self.pending_subs.push_back((topic, generation));
@@ -1345,11 +1379,17 @@ impl FeedHandler {
             ) => {
                 if code == LIGHTER_ERROR_CODE_WS_TOO_MANY_INFLIGHT {
                     log::warn!("Lighter WebSocket in-flight limit reached (code={code})");
+                } else if !self.inflight_subs.is_empty() {
+                    log::warn!(
+                        "Lighter WebSocket message limit reached (code={code}): {} subscriptions wait",
+                        self.inflight_subs.len(),
+                    );
                 }
 
-                self.retry_inflight_subscriptions(&format!(
-                    "venue rejected the WebSocket subscribe with code {code}",
-                ));
+                self.retry_inflight_subscriptions(
+                    &format!("venue rejected the WebSocket subscribe with code {code}"),
+                    RetryReason::Limited,
+                );
                 return (true, None);
             }
             (_, Some(LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED)) => {
@@ -1427,7 +1467,7 @@ impl FeedHandler {
             log::warn!(
                 "Lighter subscribe error code={LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED} channel=none: retrying inflight subscriptions"
             );
-            self.retry_inflight_subscriptions(&message);
+            self.retry_inflight_subscriptions(&message, RetryReason::Failed);
             return;
         };
 
@@ -2392,6 +2432,15 @@ fn is_sendtx_error_code(code: Option<u64>) -> bool {
     code.is_some_and(|c| LIGHTER_ERROR_CODE_TX_RANGE.contains(&c))
 }
 
+fn subscribe_backoff(step: u8) -> Duration {
+    let factor = 1_u32
+        .checked_shl(u32::from(step.saturating_sub(1)))
+        .unwrap_or(u32::MAX);
+    SUBSCRIBE_RETRY_BASE_BACKOFF
+        .saturating_mul(factor)
+        .min(SUBSCRIBE_LIMITED_MAX_BACKOFF)
+}
+
 fn already_subscribed_error(value: &serde_json::Value) -> Option<&serde_json::Value> {
     if value.get("code").and_then(|code| code.as_u64())
         == Some(LIGHTER_ERROR_CODE_ALREADY_SUBSCRIBED)
@@ -2856,7 +2905,7 @@ mod tests {
         }
 
         if retry {
-            handler.retry_inflight_subscriptions("venue rejection");
+            handler.retry_inflight_subscriptions("venue rejection", RetryReason::Failed);
         } else {
             let value = serde_json::json!({"code": 30012, "channel": "order_book:0"});
             handler.handle_control_value(&value);
@@ -3523,7 +3572,7 @@ mod tests {
             .get_mut(&topic)
             .unwrap()
             .retries = SUBSCRIBE_RETRY_MAX;
-        handler.handle_control_value(&json!({"error": {"code": 30010, "message": SECRET_MARKER}}));
+        handler.handle_control_value(&json!({"error": {"code": 30012, "message": SECRET_MARKER}}));
 
         let messages = OUTBOUND_LOG_CAPTURE.messages();
 
@@ -3548,7 +3597,7 @@ mod tests {
         assert!(messages.iter().any(|message| {
             message
                 == "Lighter subscribe error: trade:7 failed after 6 attempts: \
-                        venue rejected the WebSocket subscribe with code 30010"
+                        venue rejected the WebSocket subscribe with code 30012"
         }));
     }
 
@@ -6933,20 +6982,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case::rate_limit(30009)]
-    #[case::inflight_limit(30010)]
-    #[case::unattributed_failure(30012)]
+    #[case::rate_limited_account(30009, true)]
+    #[case::inflight_limited_account(30010, true)]
+    #[case::unattributed_failure(30012, false)]
     #[tokio::test]
-    async fn subscription_retry_exhaustion_fails_waiter_and_clears_intent(#[case] code: u64) {
+    async fn subscription_retry_exhaustion_fails_waiter_and_clears_intent(
+        #[case] code: u64,
+        #[case] account: bool,
+    ) {
         let mut handler = make_handler_with_account();
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         let (topic, _) =
             mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(7), Some(response_tx));
-        handler
+        let attempt = handler
             .subscription_attempts
             .get_mut(&topic)
-            .expect("subscription attempt")
-            .retries = SUBSCRIBE_RETRY_MAX;
+            .expect("subscription attempt");
+        attempt.retries = SUBSCRIBE_RETRY_MAX;
+        attempt.auth = account.then(|| SecretString::from("token"));
 
         let (matched, msg) =
             handle_control_text(&mut handler, &serde_json::json!({"code": code}).to_string());
@@ -6963,6 +7016,57 @@ mod tests {
         assert!(handler.inflight_subs.is_empty());
         assert!(handler.subscription_attempts.is_empty());
         assert!(handler.subscriptions.is_empty());
+    }
+
+    // 25 December 2026: the venue answered the subscribes after a reconnect with six bare 30009
+    // frames in eight seconds. All 34 topics in flight were dropped for good.
+    #[rstest]
+    #[case::rate_limit(30009)]
+    #[case::inflight_limit(30010)]
+    #[tokio::test]
+    async fn message_limit_never_drops_public_subscriptions(#[case] code: u64) {
+        let mut handler = make_handler_with_account();
+        let mut topics = Vec::new();
+        for market_index in 0..SUBSCRIBE_INFLIGHT_MAX as i64 {
+            let channel = LighterWsChannel::Trade(market_index);
+            topics.push(mark_subscription_inflight(&mut handler, channel, None).0);
+        }
+
+        for _ in 0..usize::from(u8::MAX) + 1 {
+            handle_control_text(&mut handler, &serde_json::json!({"code": code}).to_string());
+            assert!(handler.inflight_subs.is_empty());
+
+            for topic in &topics {
+                let generation = handler.subscription_attempts[topic].generation;
+                handler.queue_subscription_retry(*topic, generation);
+                assert_eq!(handler.pending_subs.pop_front(), Some((*topic, generation)));
+                handler.inflight_subs.insert(*topic, generation);
+            }
+        }
+
+        assert!(
+            handler
+                .subscription_attempts
+                .values()
+                .all(|attempt| attempt.retries == 0)
+        );
+
+        for topic in &topics {
+            let ack = serde_json::json!({"type": "subscribed", "channel": topic.as_str()});
+            handle_control_text(&mut handler, &ack.to_string());
+        }
+        assert!(handler.subscription_attempts.is_empty());
+        assert_eq!(handler.subscriptions.len(), topics.len());
+    }
+
+    #[rstest]
+    #[case::first(1, 250)]
+    #[case::last_refusal(SUBSCRIBE_RETRY_MAX, 4_000)]
+    #[case::before_cap(8, 32_000)]
+    #[case::capped(9, 60_000)]
+    #[case::no_overflow(u8::MAX, 60_000)]
+    fn subscribe_backoff_doubles_up_to_a_minute(#[case] step: u8, #[case] millis: u64) {
+        assert_eq!(subscribe_backoff(step), Duration::from_millis(millis));
     }
 
     #[rstest]
@@ -7002,8 +7106,9 @@ mod tests {
         assert!(handler.pending_subs.is_empty());
         let trade_retry = &handler.subscription_attempts[&trade_topic];
         let candle_retry = &handler.subscription_attempts[&candle_topic];
-        assert_eq!(trade_retry.retries, 1);
-        assert_eq!(candle_retry.retries, 1);
+        // A limit does not count toward the budget of refusals
+        assert_eq!(trade_retry.retries + trade_retry.limited, 1);
+        assert_eq!(candle_retry.retries + candle_retry.limited, 1);
         assert_ne!(trade_retry.generation, trade_generation);
         assert_ne!(candle_retry.generation, candle_generation);
         assert_eq!(handler.subscription_retries.len(), 2);
