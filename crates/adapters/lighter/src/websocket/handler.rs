@@ -5883,6 +5883,19 @@ mod tests {
             .expect("timed out driving the handler");
         }
 
+        fn frame(&self, payload: &serde_json::Value) -> (u64, Message) {
+            let epoch = self.client().connection_epoch();
+            (epoch, Message::Text(payload.to_string().into()))
+        }
+
+        // The venue answers with `payload`, after which one retry has to be waiting
+        async fn answer(&mut self, payload: &serde_json::Value) {
+            self.raw_tx.send(self.frame(payload)).unwrap();
+            self.drive_until(|handler| handler.subscription_retries.len() == 1)
+                .await;
+            assert!(self.handler.inflight_subs.is_empty());
+        }
+
         // Queues one subscribe write held behind an empty message bucket, on its last retry
         fn queue_write_on_last_retry(
             &mut self,
@@ -5908,6 +5921,13 @@ mod tests {
             }
             self.server.abort();
         }
+    }
+
+    // Moves the timers only: the socket keeps running in real time before and after
+    async fn skip_time(duration: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
     }
 
     fn subscribe_frame(market_index: i64) -> serde_json::Value {
@@ -5963,6 +5983,82 @@ mod tests {
                 .iter()
                 .all(|send| send.topic != topic)
         );
+
+        socket.close().await;
+    }
+
+    // Both limits in turn, more often than the retry budget: the real loop waits for the backoff,
+    // writes the subscribe again each time, and the waiter hears only of the acceptance.
+    #[tokio::test]
+    async fn limited_public_subscribe_is_written_again_until_accepted() {
+        let mut socket = LiveSocket::connect().await;
+        let mut waiter_rx = socket.subscribe(0);
+
+        for limit in 0..SUBSCRIBE_RETRY_MAX + 2 {
+            assert_eq!(
+                socket.drive_until_written().await,
+                (0, subscribe_frame(0)),
+                "write {limit}"
+            );
+            let code = if limit % 2 == 0 { 30009 } else { 30010 };
+            socket.answer(&json!({"code": code})).await;
+            assert!(socket.handler.pending_subs.is_empty());
+            assert!(waiter_rx.try_recv().is_err());
+            skip_time(subscribe_backoff(limit + 1)).await;
+        }
+
+        assert_eq!(socket.drive_until_written().await, (0, subscribe_frame(0)));
+        socket
+            .raw_tx
+            .send(socket.frame(&json!({"type": "subscribed", "channel": "trade:0"})))
+            .unwrap();
+        socket
+            .drive_until(|handler| handler.subscription_attempts.is_empty())
+            .await;
+
+        assert_eq!(waiter_rx.try_recv(), Ok(Ok(())));
+        assert!(socket.handler.inflight_subs.is_empty());
+        assert!(socket.handler.subscription_retries.is_empty());
+        assert!(socket.written_rx.try_recv().is_err());
+
+        socket.close().await;
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_during_limit_backoff_is_not_undone_by_the_timer() {
+        let mut socket = LiveSocket::connect().await;
+        let mut cancelled_rx = socket.subscribe(0);
+        assert_eq!(socket.drive_until_written().await, (0, subscribe_frame(0)));
+        socket.answer(&json!({"code": 30009})).await;
+
+        socket
+            .cmd_tx
+            .send(HandlerCommand::Unsubscribe {
+                channel: LighterWsChannel::Trade(0),
+            })
+            .unwrap();
+        socket
+            .drive_until(|handler| handler.subscription_attempts.is_empty())
+            .await;
+        assert!(cancelled_rx.try_recv().unwrap().is_err());
+
+        skip_time(SUBSCRIBE_LIMITED_MAX_BACKOFF).await;
+        socket
+            .drive_until(|handler| handler.subscription_retries.is_empty())
+            .await;
+        let _next_rx = socket.subscribe(1);
+
+        // Writes leave in order, so a revived trade/0 subscribe would come before trade/1
+        loop {
+            let (_, written) = socket.drive_until_written().await;
+            if written == subscribe_frame(1) {
+                break;
+            }
+            assert_eq!(
+                written,
+                json!({"type": "unsubscribe", "channel": "trade/0"})
+            );
+        }
 
         socket.close().await;
     }

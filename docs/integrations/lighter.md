@@ -1570,9 +1570,10 @@ across clients and processes sharing an IP, including room for reconnects.
 
 Each socket admits up to 35 unacknowledged subscribe requests. Budget the venue's 50 in-flight messages
 across all sockets on the IP. A message-rate (`30009`) or in-flight (`30010`) rejection triggers
-[book recovery](#retry-limits-and-reconnects) for pending books. Other pending subscriptions retry up
-to five times before the current attempt fails. A failed replay keeps its subscription intent for
-the next reconnect.
+[book recovery](#retry-limits-and-reconnects) for pending books. Other pending public subscriptions
+retry until the venue accepts them, with a wait that doubles from 250 milliseconds to one minute.
+Pending account subscriptions retry up to five times before the current attempt fails. A failed replay
+keeps its subscription intent for the next reconnect.
 
 ### Historical request limits
 
