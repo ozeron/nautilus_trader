@@ -7032,7 +7032,7 @@ mod tests {
             topics.push(mark_subscription_inflight(&mut handler, channel, None).0);
         }
 
-        for _ in 0..usize::from(u8::MAX) + 1 {
+        for _ in 0..=usize::from(u8::MAX) {
             handle_control_text(&mut handler, &serde_json::json!({"code": code}).to_string());
             assert!(handler.inflight_subs.is_empty());
 
